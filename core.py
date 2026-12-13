@@ -1,0 +1,320 @@
+"""Urdu Unicode Extractor - core engine (MEEM ONLINE ACADEMY).
+Extract. Preserve. Export. Only process content you are authorized to reuse."""
+import csv, hashlib, html, io, ipaddress, json, re, socket, sqlite3, time
+import unicodedata, urllib.robotparser
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urljoin, urlparse
+from xml.sax.saxutils import escape as xml_escape
+
+APP_NAME = "Urdu Unicode Extractor"
+ORG = "MEEM ONLINE ACADEMY"
+VERSION = "1.0.0"
+
+ARABIC = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
+URDU_SPECIFIC = set("ٹڈڑےھۃؤئیں")  # letters typical of Urdu
+DIACRITICS = re.compile(r"[\u064B-\u0652\u0670]")
+
+def normalize(text: str) -> str:
+    return unicodedata.normalize("NFC", text or "").strip()
+
+def urdu_ratio(text: str) -> float:
+    letters = [c for c in text if c.isalpha()]
+    if not letters:
+        return 0.0
+    return sum(1 for c in letters if ARABIC.match(c)) / len(letters)
+
+def is_urdu(text: str, threshold: float = 0.5) -> bool:
+    return urdu_ratio(text) >= threshold and len(text.strip()) >= 2
+
+def looks_urdu_not_arabic(text: str) -> bool:
+    return any(c in URDU_SPECIFIC for c in text)
+
+@dataclass
+class Page:
+    url: str
+    title: str = ""
+    paragraphs: list = field(default_factory=list)
+    source_type: str = "website"
+    status: str = "ok"
+    extracted_at: str = ""
+
+    @property
+    def word_count(self):
+        return sum(len(p.split()) for p in self.paragraphs)
+
+def extract_from_html(html_text: str, url: str = "", urdu_only: bool = True) -> Page:
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(html_text, "html.parser")
+    for tag in soup(["script", "style", "nav", "footer", "header", "aside",
+                     "form", "noscript", "iframe", "svg"]):
+        tag.decompose()
+    title = normalize(soup.title.get_text()) if soup.title else ""
+    paras, seen = [], set()
+    for el in soup.find_all(["h1", "h2", "h3", "h4", "p", "li", "blockquote", "td"]):
+        text = normalize(re.sub(r"\s+", " ", el.get_text(" ")))
+        if len(text) < 2:
+            continue
+        if urdu_only and not is_urdu(text):
+            continue
+        key = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if key in seen:
+            continue
+        seen.add(key)
+        paras.append(text)
+    return Page(url=url, title=title, paragraphs=paras,
+                extracted_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+
+# ---------- URL safety ----------
+def validate_url(url: str) -> str:
+    p = urlparse(url.strip())
+    if p.scheme not in ("http", "https") or not p.hostname:
+        raise ValueError("Only http/https URLs are allowed.")
+    host = p.hostname.lower()
+    if host in ("localhost",) or host.endswith(".local"):
+        raise ValueError("Local addresses are blocked.")
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror as e:
+        raise ValueError(f"Cannot resolve host: {host}") from e
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            raise ValueError("Private/internal addresses are blocked.")
+    return url.strip()
+
+# ---------- Crawler ----------
+class Crawler:
+    def __init__(self, start_url, max_pages=500, max_depth=5, same_domain=True,
+                 delay=0.5, timeout=15, urdu_only=True, on_page=None, on_log=None):
+        self.start = validate_url(start_url)
+        self.max_pages, self.max_depth = max_pages, max_depth
+        self.same_domain, self.delay, self.timeout = same_domain, delay, timeout
+        self.urdu_only = urdu_only
+        self.on_page = on_page or (lambda p: None)
+        self.on_log = on_log or (lambda m: None)
+        self.paused = False
+        self.cancelled = False
+        self.pages = []
+        self.failed = 0
+        self._rp = None
+
+    def _robots_ok(self, url):
+        if self._rp is None:
+            p = urlparse(self.start)
+            self._rp = urllib.robotparser.RobotFileParser()
+            self._rp.set_url(f"{p.scheme}://{p.netloc}/robots.txt")
+            try:
+                self._rp.read()
+            except Exception:
+                self._rp = False
+        if not self._rp:
+            return True
+        return self._rp.can_fetch("UrduUnicodeExtractor", url)
+
+    def run(self):
+        import requests
+        domain = urlparse(self.start).netloc
+        queue = [(self.start, 0)]
+        seen = {self.start}
+        session = requests.Session()
+        session.headers["User-Agent"] = "UrduUnicodeExtractor/1.0 (MEEM ONLINE ACADEMY)"
+        while queue and len(self.pages) < self.max_pages and not self.cancelled:
+            while self.paused and not self.cancelled:
+                time.sleep(0.2)
+            url, depth = queue.pop(0)
+            if not self._robots_ok(url):
+                self.on_log(f"robots.txt blocks: {url}")
+                continue
+            try:
+                validate_url(url)
+                r = session.get(url, timeout=self.timeout)
+                r.raise_for_status()
+                if "text/html" not in r.headers.get("Content-Type", "text/html"):
+                    continue
+                if len(r.content) > 10 * 1024 * 1024:
+                    self.on_log(f"Too large, skipped: {url}")
+                    continue
+                r.encoding = r.encoding or "utf-8"
+                page = extract_from_html(r.text, url, self.urdu_only)
+                self.pages.append(page)
+                self.on_page(page)
+                self.on_log(f"OK {url} — {len(page.paragraphs)} paragraphs")
+                if depth < self.max_depth:
+                    from bs4 import BeautifulSoup
+                    for a in BeautifulSoup(r.text, "html.parser").find_all("a", href=True):
+                        nxt = urljoin(url, a["href"]).split("#")[0]
+                        if nxt in seen or not nxt.startswith("http"):
+                            continue
+                        if self.same_domain and urlparse(nxt).netloc != domain:
+                            continue
+                        seen.add(nxt)
+                        queue.append((nxt, depth + 1))
+            except Exception as e:
+                self.failed += 1
+                self.on_log(f"FAILED {url}: {e}")
+            if self.delay:
+                time.sleep(self.delay)
+        return self.pages
+
+# ---------- OCR / documents ----------
+def extract_document(path: str) -> Page:
+    """PDF: embedded text via PyMuPDF. Images/PDF OCR needs Tesseract binary."""
+    p = Path(path)
+    suffix = p.suffix.lower()
+    if suffix == ".pdf":
+        import fitz
+        paras = []
+        with fitz.open(path) as doc:
+            for page in doc:
+                for block in page.get_text().split("\n\n"):
+                    t = normalize(re.sub(r"\s+", " ", block))
+                    if len(t) >= 2 and is_urdu(t):
+                        paras.append(t)
+        if paras:
+            return Page(url=str(p), title=p.name, paragraphs=paras, source_type="pdf",
+                        extracted_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        raise RuntimeError("No embedded Urdu text in this PDF. OCR needs Tesseract "
+                           "(urd) installed on Windows; see README.")
+    if suffix in (".jpg", ".jpeg", ".png", ".tif", ".tiff"):
+        import shutil, subprocess, tempfile, os
+        exe = shutil.which("tesseract")
+        if not exe:
+            raise RuntimeError("Tesseract OCR is not installed. Install Tesseract with "
+                               "Urdu language data (urd.traineddata); see README.")
+        with tempfile.TemporaryDirectory() as td:
+            out = os.path.join(td, "out")
+            subprocess.run([exe, path, out, "-l", "urd"], check=True,
+                           capture_output=True, timeout=300)
+            text = Path(out + ".txt").read_text(encoding="utf-8", errors="ignore")
+        paras = [normalize(x) for x in text.split("\n\n") if len(normalize(x)) >= 2]
+        return Page(url=str(p), title=p.name, paragraphs=paras, source_type="ocr",
+                    extracted_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    raise ValueError("Supported: PDF, JPG, JPEG, PNG, TIFF.")
+
+# ---------- Exports ----------
+def export_pages(pages, fmt: str, dest: str) -> str:
+    fmt = fmt.lower()
+    dest = str(dest)
+    if fmt == "txt":
+        lines = [f"{APP_NAME} — {ORG}", "Extract. Preserve. Export.", ""]
+        for pg in pages:
+            lines += [pg.title, pg.url, ""] + pg.paragraphs + ["", "-" * 40, ""]
+        Path(dest).write_text("\n".join(lines), encoding="utf-8")
+    elif fmt == "json":
+        data = {"app": APP_NAME, "org": ORG, "version": VERSION,
+                "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "pages": [{"title": p.title, "url": p.url, "source_type": p.source_type,
+                           "extracted_at": p.extracted_at, "paragraphs": p.paragraphs}
+                          for p in pages]}
+        Path(dest).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    elif fmt == "csv":
+        with open(dest, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f)
+            w.writerow(["title", "url", "paragraph", "source_type", "date"])
+            for p in pages:
+                for para in p.paragraphs:
+                    w.writerow([p.title, p.url, para, p.source_type, p.extracted_at])
+    elif fmt == "html":
+        body = [f"<h1>{APP_NAME}</h1><p>{ORG} — Extract. Preserve. Export.</p>"]
+        for p in pages:
+            body.append(f"<h2>{html.escape(p.title)}</h2>"
+                        f"<p><a href='{html.escape(p.url)}'>{html.escape(p.url)}</a></p>")
+            body += [f"<p dir='rtl' lang='ur'>{html.escape(x)}</p>" for x in p.paragraphs]
+        Path(dest).write_text(
+            "<!DOCTYPE html><html lang='ur'><head><meta charset='utf-8'>"
+            f"<title>{APP_NAME}</title><style>body{{font-family:sans-serif;"
+            "max-width:800px;margin:auto;line-height:2}</style></head><body>"
+            + "\n".join(body) + "</body></html>", encoding="utf-8")
+    elif fmt == "xml":
+        parts = ["<?xml version='1.0' encoding='UTF-8'?>",
+                 f"<extraction app='{APP_NAME}' org='{ORG}'>"]
+        for p in pages:
+            parts.append(f"<page><title>{xml_escape(p.title)}</title>"
+                         f"<url>{xml_escape(p.url)}</url>"
+                         f"<sourceType>{p.source_type}</sourceType>"
+                         f"<date>{p.extracted_at}</date><paragraphs>")
+            parts += [f"<paragraph>{xml_escape(x)}</paragraph>" for x in p.paragraphs]
+            parts.append("</paragraphs></page>")
+        parts.append("</extraction>")
+        Path(dest).write_text("\n".join(parts), encoding="utf-8")
+    elif fmt == "docx":
+        from docx import Document
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        doc = Document()
+        doc.add_heading(APP_NAME, 0)
+        doc.add_paragraph(f"{ORG} — Extract. Preserve. Export.")
+        for p in pages:
+            doc.add_heading(p.title or p.url, 1)
+            doc.add_paragraph(p.url)
+            for para in p.paragraphs:
+                par = doc.add_paragraph(para)
+                par.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        doc.save(dest)
+    else:
+        raise ValueError(f"Unknown format: {fmt}")
+    return dest
+
+# ---------- Database ----------
+class Store:
+    def __init__(self, db_path):
+        self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        self.conn.executescript("""
+        CREATE TABLE IF NOT EXISTS pages(
+          id INTEGER PRIMARY KEY, url TEXT, title TEXT, source_type TEXT,
+          status TEXT, extracted_at TEXT, fingerprint TEXT UNIQUE);
+        CREATE TABLE IF NOT EXISTS paragraphs(
+          id INTEGER PRIMARY KEY, page_id INTEGER, text TEXT, edited_text TEXT);
+        CREATE TABLE IF NOT EXISTS jobs(
+          id INTEGER PRIMARY KEY, kind TEXT, target TEXT, started_at TEXT,
+          finished_at TEXT, pages INTEGER, failed INTEGER);
+        CREATE TABLE IF NOT EXISTS exports(
+          id INTEGER PRIMARY KEY, fmt TEXT, dest TEXT, created_at TEXT);
+        """)
+        self.conn.commit()
+
+    def save_page(self, page: Page):
+        fp = hashlib.sha256((page.url + "\n".join(page.paragraphs)).encode()).hexdigest()
+        cur = self.conn.execute(
+            "INSERT OR IGNORE INTO pages(url,title,source_type,status,extracted_at,fingerprint)"
+            " VALUES(?,?,?,?,?,?)",
+            (page.url, page.title, page.source_type, page.status, page.extracted_at, fp))
+        if cur.lastrowid and cur.rowcount:
+            pid = cur.lastrowid
+            self.conn.executemany("INSERT INTO paragraphs(page_id,text) VALUES(?,?)",
+                                  [(pid, t) for t in page.paragraphs])
+        self.conn.commit()
+
+    def stats(self):
+        q = lambda s: self.conn.execute(s).fetchone()[0] or 0
+        return {
+            "pages": q("SELECT COUNT(*) FROM pages"),
+            "paragraphs": q("SELECT COUNT(*) FROM paragraphs"),
+            "words": sum(len(r[0].split()) for r in
+                         self.conn.execute("SELECT text FROM paragraphs")),
+            "ocr": q("SELECT COUNT(*) FROM pages WHERE source_type IN ('ocr','pdf')"),
+            "jobs": q("SELECT COUNT(*) FROM jobs"),
+        }
+
+    def all_pages(self):
+        pages = []
+        for row in self.conn.execute(
+                "SELECT id,url,title,source_type,status,extracted_at FROM pages ORDER BY id"):
+            paras = [r[0] for r in self.conn.execute(
+                "SELECT COALESCE(edited_text,text) FROM paragraphs WHERE page_id=? ORDER BY id",
+                (row[0],))]
+            pages.append(Page(url=row[1], title=row[2], paragraphs=paras,
+                              source_type=row[3], status=row[4], extracted_at=row[5]))
+        return pages
+
+    def log_job(self, kind, target, pages, failed):
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self.conn.execute("INSERT INTO jobs(kind,target,started_at,finished_at,pages,failed)"
+                          " VALUES(?,?,?,?,?,?)", (kind, target, now, now, pages, failed))
+        self.conn.commit()
+
+    def log_export(self, fmt, dest):
+        self.conn.execute("INSERT INTO exports(fmt,dest,created_at) VALUES(?,?,?)",
+                          (fmt, dest, datetime.now(timezone.utc).isoformat(timespec="seconds")))
+        self.conn.commit()

@@ -1,0 +1,262 @@
+"""Urdu Unicode Extractor — MEEM ONLINE ACADEMY. Extract. Preserve. Export."""
+import os, sys, threading
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer, Signal, QObject
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (QApplication, QCheckBox, QFileDialog, QHBoxLayout,
+    QLabel, QLineEdit, QListWidget, QMainWindow, QMessageBox, QPlainTextEdit,
+    QPushButton, QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
+
+import core
+
+NAVY, NAVY2, GOLD, CREAM, TEXT = "#092B4D", "#123E69", "#E8B84E", "#FBFAF6", "#172B43"
+STYLE = f"""
+QMainWindow, QWidget {{ background:{CREAM}; color:{TEXT}; font-family:'Segoe UI',sans-serif; }}
+QPushButton {{ background:{NAVY}; color:white; border:none; border-radius:8px; padding:9px 16px; }}
+QPushButton:hover {{ background:{NAVY2}; }}
+QPushButton#gold {{ background:{GOLD}; color:{NAVY}; font-weight:bold; }}
+QLineEdit, QPlainTextEdit, QListWidget, QSpinBox {{ background:white; border:1px solid #d8d2c4;
+  border-radius:8px; padding:7px; }}
+QLabel#h {{ font-size:20px; font-weight:bold; color:{NAVY}; }}
+"""
+
+class Signals(QObject):
+    log = Signal(str)
+    page = Signal(object)
+    done = Signal(str)
+
+class Main(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Urdu Unicode Extractor — MEEM ONLINE ACADEMY")
+        self.resize(1180, 760)
+        self.setStyleSheet(STYLE)
+        data_dir = Path(os.environ.get("APPDATA", Path.home())) / "UrduUnicodeExtractor"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        self.store = core.Store(data_dir / "data.db")
+        self.pages = self.store.all_pages()
+        self.crawler = None
+        self.sig = Signals()
+        self.sig.log.connect(lambda m: self.log.appendPlainText(m))
+        self.sig.page.connect(self._on_page)
+        self.sig.done.connect(self._on_done)
+
+        root = QWidget(); layout = QHBoxLayout(root); layout.setContentsMargins(0, 0, 0, 0)
+        side = QWidget(); side.setFixedWidth(230)
+        side.setStyleSheet(f"background:{NAVY};")
+        sl = QVBoxLayout(side)
+        logo = QLabel("MEEM\nONLINE ACADEMY")
+        logo.setStyleSheet(f"color:{GOLD};font-size:19px;font-weight:bold;padding:14px;")
+        sl.addWidget(logo)
+        sub = QLabel("Urdu Unicode Extractor\nExtract. Preserve. Export.")
+        sub.setStyleSheet("color:white;padding:0 14px 14px 14px;")
+        sl.addWidget(sub)
+        self.stack = QStackedWidget()
+        self.nav = QListWidget()
+        self.nav.setStyleSheet(f"background:{NAVY};color:white;border:none;font-size:15px;")
+        for name in ["Dashboard", "Website Scanner", "OCR Studio", "Extracted Data",
+                     "Export Center", "History", "About"]:
+            self.nav.addItem(name)
+        self.nav.currentRowChanged.connect(self._nav)
+        sl.addWidget(self.nav, 1)
+        foot = QLabel("A Product by\nMEEM ONLINE ACADEMY")
+        foot.setStyleSheet(f"color:{GOLD};padding:14px;font-size:12px;")
+        sl.addWidget(foot)
+        layout.addWidget(side); layout.addWidget(self.stack, 1)
+        self.setCentralWidget(root)
+
+        self.stack.addWidget(self._dashboard())
+        self.stack.addWidget(self._scanner())
+        self.stack.addWidget(self._ocr())
+        self.stack.addWidget(self._data())
+        self.stack.addWidget(self._export())
+        self.stack.addWidget(self._history())
+        self.stack.addWidget(self._about())
+        self.nav.setCurrentRow(0)
+        self._refresh()
+
+    # ---------- pages ----------
+    def _page(self, title):
+        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(26, 22, 26, 22)
+        h = QLabel(title); h.setObjectName("h"); v.addWidget(h)
+        return w, v
+
+    def _dashboard(self):
+        w, v = self._page("Dashboard")
+        self.stats_label = QLabel(); self.stats_label.setStyleSheet("font-size:16px;line-height:1.6;")
+        v.addWidget(self.stats_label)
+        note = QLabel("Only extract content you are authorized to access and reuse. "
+                      "robots.txt is respected; private addresses are blocked.")
+        note.setWordWrap(True); v.addWidget(note); v.addStretch(1)
+        return w
+
+    def _scanner(self):
+        w, v = self._page("Website Scanner")
+        self.url = QLineEdit(); self.url.setPlaceholderText("https://example.com")
+        v.addWidget(self.url)
+        row = QHBoxLayout()
+        self.max_pages = QSpinBox(); self.max_pages.setRange(1, 100000); self.max_pages.setValue(500)
+        self.max_depth = QSpinBox(); self.max_depth.setRange(0, 20); self.max_depth.setValue(5)
+        self.same_domain = QCheckBox("Same domain only"); self.same_domain.setChecked(True)
+        self.urdu_only = QCheckBox("Urdu only"); self.urdu_only.setChecked(True)
+        row.addWidget(QLabel("Max pages")); row.addWidget(self.max_pages)
+        row.addWidget(QLabel("Depth")); row.addWidget(self.max_depth)
+        row.addWidget(self.same_domain); row.addWidget(self.urdu_only); row.addStretch(1)
+        v.addLayout(row)
+        btns = QHBoxLayout()
+        for label, fn, gold in [("Start", self._start, True), ("Pause", self._pause, False),
+                                ("Resume", self._resume, False), ("Cancel", self._cancel, False)]:
+            b = QPushButton(label)
+            if gold: b.setObjectName("gold")
+            b.clicked.connect(fn); btns.addWidget(b)
+        btns.addStretch(1); v.addLayout(btns)
+        self.log = QPlainTextEdit(); self.log.setReadOnly(True)
+        v.addWidget(self.log, 1)
+        return w
+
+    def _ocr(self):
+        w, v = self._page("OCR Studio")
+        v.addWidget(QLabel("PDF with embedded Urdu text works directly. Scanned images/PDFs "
+                           "need Tesseract OCR with Urdu data (urd) — see README. "
+                           "OCR text is marked separately and is not verified original text."))
+        b = QPushButton("Select PDF / Image"); b.setObjectName("gold")
+        b.clicked.connect(self._ocr_file); v.addWidget(b)
+        self.ocr_out = QPlainTextEdit(); self.ocr_out.setReadOnly(True)
+        self.ocr_out.setLayoutDirection(Qt.RightToLeft)
+        v.addWidget(self.ocr_out, 1)
+        return w
+
+    def _data(self):
+        w, v = self._page("Extracted Data")
+        self.search = QLineEdit(); self.search.setPlaceholderText("Search extracted Urdu text…")
+        self.search.textChanged.connect(self._refresh_data)
+        v.addWidget(self.search)
+        self.data_list = QListWidget(); self.data_list.setLayoutDirection(Qt.RightToLeft)
+        v.addWidget(self.data_list, 1)
+        return w
+
+    def _export(self):
+        w, v = self._page("Export Center")
+        v.addWidget(QLabel("Export all extracted data. Choose a format:"))
+        for fmt in ["TXT", "DOCX", "JSON", "CSV", "HTML", "XML"]:
+            b = QPushButton(f"Export {fmt}")
+            b.clicked.connect(lambda _=False, f=fmt: self._do_export(f))
+            v.addWidget(b)
+        v.addStretch(1)
+        return w
+
+    def _history(self):
+        w, v = self._page("Extraction History")
+        self.history_list = QListWidget(); v.addWidget(self.history_list, 1)
+        return w
+
+    def _about(self):
+        w, v = self._page("About")
+        t = QLabel("MEEM ONLINE ACADEMY\n\nUrdu Unicode Extractor\n"
+                   "Extract. Preserve. Export.\nLearn • Create • Innovate\n\n"
+                   "A professional utility for collecting, organizing and exporting "
+                   f"authorized Urdu Unicode content.\n\nVersion {core.VERSION}\n"
+                   "A Product by MEEM ONLINE ACADEMY")
+        t.setStyleSheet("font-size:16px;"); v.addWidget(t); v.addStretch(1)
+        return w
+
+    # ---------- actions ----------
+    def _nav(self, row):
+        self.stack.setCurrentIndex(row)
+        self._refresh()
+
+    def _refresh(self):
+        s = self.store.stats()
+        self.stats_label.setText(
+            f"Pages scanned: {s['pages']}\nUrdu paragraphs: {s['paragraphs']}\n"
+            f"Urdu words: {s['words']}\nOCR/PDF documents: {s['ocr']}\nJobs: {s['jobs']}")
+        self._refresh_data()
+        self.history_list.clear()
+        for row in self.store.conn.execute(
+                "SELECT kind,target,pages,failed,finished_at FROM jobs ORDER BY id DESC"):
+            self.history_list.addItem(f"{row[4]}  {row[0]}  {row[1]}  pages={row[2]} failed={row[3]}")
+
+    def _refresh_data(self):
+        q = self.search.text().strip() if hasattr(self, "search") else ""
+        self.data_list.clear()
+        for p in self.pages:
+            for para in p.paragraphs:
+                if q and q not in para and q not in p.url:
+                    continue
+                self.data_list.addItem(para)
+
+    def _start(self):
+        url = self.url.text().strip()
+        if not url:
+            QMessageBox.warning(self, "URL", "Enter a website URL first."); return
+        try:
+            self.crawler = core.Crawler(
+                url, max_pages=self.max_pages.value(), max_depth=self.max_depth.value(),
+                same_domain=self.same_domain.isChecked(), urdu_only=self.urdu_only.isChecked(),
+                on_page=lambda p: self.sig.page.emit(p),
+                on_log=lambda m: self.sig.log.emit(m))
+        except ValueError as e:
+            QMessageBox.warning(self, "Invalid URL", str(e)); return
+        self.log.appendPlainText(f"Starting: {url}")
+        def work():
+            pages = self.crawler.run()
+            self.store.log_job("website", url, len(pages), self.crawler.failed)
+            self.sig.done.emit(f"Finished: {len(pages)} pages, {self.crawler.failed} failed.")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _pause(self):
+        if self.crawler: self.crawler.paused = True; self.log.appendPlainText("Paused.")
+
+    def _resume(self):
+        if self.crawler: self.crawler.paused = False; self.log.appendPlainText("Resumed.")
+
+    def _cancel(self):
+        if self.crawler: self.crawler.cancelled = True; self.log.appendPlainText("Cancelling…")
+
+    def _on_page(self, page):
+        self.pages.append(page)
+        self.store.save_page(page)
+        self._refresh()
+
+    def _on_done(self, msg):
+        self.log.appendPlainText(msg)
+        self._refresh()
+
+    def _ocr_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select document", "", "Documents (*.pdf *.jpg *.jpeg *.png *.tif *.tiff)")
+        if not path:
+            return
+        try:
+            page = core.extract_document(path)
+        except Exception as e:
+            QMessageBox.warning(self, "OCR Studio", str(e)); return
+        self.pages.append(page); self.store.save_page(page)
+        self.store.log_job(page.source_type, path, 1, 0)
+        self.ocr_out.setPlainText("\n\n".join(page.paragraphs))
+        self._refresh()
+
+    def _do_export(self, fmt):
+        if not self.pages:
+            QMessageBox.information(self, "Export", "No extracted data yet."); return
+        dest, _ = QFileDialog.getSaveFileName(
+            self, f"Export {fmt}", f"urdu-extract.{fmt.lower()}", f"{fmt} (*.{fmt.lower()})")
+        if not dest:
+            return
+        try:
+            core.export_pages(self.pages, fmt, dest)
+            self.store.log_export(fmt, dest)
+            QMessageBox.information(self, "Export", f"Saved:\n{dest}")
+        except Exception as e:
+            QMessageBox.warning(self, "Export failed", str(e))
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("Urdu Unicode Extractor")
+    app.setOrganizationName("MEEM ONLINE ACADEMY")
+    win = Main(); win.show()
+    sys.exit(app.exec())
+
+if __name__ == "__main__":
+    main()
