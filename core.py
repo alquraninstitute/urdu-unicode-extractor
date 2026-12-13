@@ -10,7 +10,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 APP_NAME = "Urdu Unicode Extractor"
 ORG = "MEEM ONLINE ACADEMY"
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 
 # Many Urdu websites sit behind a firewall that rejects unknown/minimal
 # clients with 403 or a dropped connection. Send the same ordinary headers
@@ -20,7 +20,7 @@ BROWSER_HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                    "AppleWebKit/537.36 (KHTML, like Gecko) "
                    "Chrome/131.0.0.0 Safari/537.36 "
-                   "UrduUnicodeExtractor/1.0.1 (MEEM ONLINE ACADEMY)"),
+                   "UrduUnicodeExtractor/1.0.2 (MEEM ONLINE ACADEMY)"),
     "Accept": ("text/html,application/xhtml+xml,application/xml;q=0.9,"
                "image/avif,image/webp,*/*;q=0.8"),
     "Accept-Language": "ur-PK,ur;q=0.9,en;q=0.8",
@@ -62,6 +62,7 @@ class Page:
     source_type: str = "website"
     status: str = "ok"
     extracted_at: str = ""
+    links: list = field(default_factory=list)
 
     @property
     def word_count(self):
@@ -116,7 +117,8 @@ def validate_url(url: str) -> str:
 # ---------- Crawler ----------
 class Crawler:
     def __init__(self, start_url, max_pages=500, max_depth=5, same_domain=True,
-                 delay=1.0, timeout=25, urdu_only=True, on_page=None, on_log=None):
+                 delay=1.0, timeout=25, urdu_only=True, on_page=None, on_log=None,
+                 known=None):
         self.start = validate_url(start_url)
         self.max_pages, self.max_depth = max_pages, max_depth
         self.same_domain, self.delay, self.timeout = same_domain, delay, timeout
@@ -127,6 +129,9 @@ class Crawler:
         self.cancelled = False
         self.pages = []
         self.failed = 0
+        self.skipped = 0
+        # url -> outgoing links, from earlier runs (resume support)
+        self.known = known or {}
         self._rp = None
 
     def _robots_ok(self, url, session=None):
@@ -260,6 +265,26 @@ class Crawler:
                     "Wait a few minutes and use fewer Max pages.")
         return f"FAILED {url}: {e}"
 
+    def _enqueue(self, links, domain, seen, queue, depth):
+        for nxt in links:
+            if nxt in seen or not nxt.startswith("http"):
+                continue
+            if self.same_domain and urlparse(nxt).netloc != domain:
+                continue
+            seen.add(nxt)
+            queue.append((nxt, depth))
+
+    @staticmethod
+    def _page_links(html_text, url):
+        from bs4 import BeautifulSoup
+        links, seen = [], set()
+        for a in BeautifulSoup(html_text, "html.parser").find_all("a", href=True):
+            nxt = urljoin(url, a["href"]).split("#")[0]
+            if nxt.startswith("http") and nxt not in seen:
+                seen.add(nxt)
+                links.append(nxt)
+        return links
+
     def run(self):
         import requests
         domain = urlparse(self.start).netloc
@@ -267,10 +292,22 @@ class Crawler:
         seen = {self.start}
         session = requests.Session()
         session.headers.update(BROWSER_HEADERS)
+        if self.known:
+            self.on_log(f"Resume: {len(self.known)} pages already extracted "
+                        "will be skipped; only new pages count.")
         while queue and len(self.pages) < self.max_pages and not self.cancelled:
             while self.paused and not self.cancelled:
                 time.sleep(0.2)
             url, depth = queue.pop(0)
+            known_links = self.known.get(url)
+            if known_links:
+                # Already extracted in an earlier run: walk its saved
+                # links to reach new pages without fetching it again.
+                self.skipped += 1
+                if self.skipped % 100 == 0:
+                    self.on_log(f"Skipped {self.skipped} already-extracted pages…")
+                self._enqueue(known_links, domain, seen, queue, depth + 1)
+                continue
             if not self._robots_ok(url, session):
                 self.on_log(f"robots.txt blocks: {url}")
                 continue
@@ -284,6 +321,11 @@ class Crawler:
                         raise fetch_error
                     r = None
                 if r is not None:
+                    final_host = (urlparse(r.url).hostname or "").removeprefix("www.")
+                    start_host = (urlparse(self.start).hostname or "").removeprefix("www.")
+                    if self.same_domain and final_host != start_host:
+                        self.on_log(f"Skipped external redirect: {url} -> {r.url}")
+                        continue
                     ctype = r.headers.get("Content-Type", "text/html").lower()
                     if ctype and "html" not in ctype and "text/plain" not in ctype:
                         continue
@@ -294,24 +336,26 @@ class Crawler:
                         r.encoding = r.apparent_encoding or "utf-8"
                     html_text = r.text
                 page = extract_from_html(html_text, url, self.urdu_only)
-                self.pages.append(page)
-                self.on_page(page)
-                self.on_log(f"OK {url} — {len(page.paragraphs)} paragraphs")
-                if depth < self.max_depth:
-                    from bs4 import BeautifulSoup
-                    for a in BeautifulSoup(html_text, "html.parser").find_all("a", href=True):
-                        nxt = urljoin(url, a["href"]).split("#")[0]
-                        if nxt in seen or not nxt.startswith("http"):
-                            continue
-                        if self.same_domain and urlparse(nxt).netloc != domain:
-                            continue
-                        seen.add(nxt)
-                        queue.append((nxt, depth + 1))
+                page.links = self._page_links(html_text, url)
+                if url in self.known:
+                    # Extracted by an older version without saved links:
+                    # keep the links for next time, do not count it again.
+                    self.skipped += 1
+                    self.on_page(page)
+                    self._enqueue(page.links, domain, seen, queue, depth + 1)
+                else:
+                    self.pages.append(page)
+                    self.on_page(page)
+                    self.on_log(f"OK {url} — {len(page.paragraphs)} paragraphs")
+                    if depth < self.max_depth:
+                        self._enqueue(page.links, domain, seen, queue, depth + 1)
             except Exception as e:
                 self.failed += 1
                 self.on_log(self.friendly_error(url, e))
             if self.delay:
                 time.sleep(self.delay)
+        if self.skipped:
+            self.on_log(f"Skipped {self.skipped} already-extracted pages in total.")
         return self.pages
 
 # ---------- OCR / documents ----------
@@ -428,14 +472,33 @@ class Store:
         CREATE TABLE IF NOT EXISTS exports(
           id INTEGER PRIMARY KEY, fmt TEXT, dest TEXT, created_at TEXT);
         """)
+        cols = [r[1] for r in self.conn.execute("PRAGMA table_info(pages)")]
+        if "links" not in cols:
+            self.conn.execute("ALTER TABLE pages ADD COLUMN links TEXT DEFAULT '[]'")
         self.conn.commit()
+
+    def known_pages(self):
+        """url -> outgoing links, for resume (skip already-extracted)."""
+        known = {}
+        for url, links in self.conn.execute(
+                "SELECT url, links FROM pages WHERE source_type='website'"):
+            try:
+                known[url] = json.loads(links or "[]")
+            except Exception:
+                known[url] = []
+        return known
 
     def save_page(self, page: Page):
         fp = hashlib.sha256((page.url + "\n".join(page.paragraphs)).encode()).hexdigest()
         cur = self.conn.execute(
-            "INSERT OR IGNORE INTO pages(url,title,source_type,status,extracted_at,fingerprint)"
-            " VALUES(?,?,?,?,?,?)",
-            (page.url, page.title, page.source_type, page.status, page.extracted_at, fp))
+            "INSERT OR IGNORE INTO pages(url,title,source_type,status,extracted_at,fingerprint,links)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (page.url, page.title, page.source_type, page.status, page.extracted_at, fp,
+             json.dumps(getattr(page, "links", []) or [])))
+        if not cur.rowcount and getattr(page, "links", None):
+            # Duplicate page: still refresh its saved links for resume.
+            self.conn.execute("UPDATE pages SET links=? WHERE url=?",
+                              (json.dumps(page.links), page.url))
         if cur.lastrowid and cur.rowcount:
             pid = cur.lastrowid
             self.conn.executemany("INSERT INTO paragraphs(page_id,text) VALUES(?,?)",

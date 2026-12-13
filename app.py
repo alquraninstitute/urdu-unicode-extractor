@@ -202,6 +202,7 @@ class Main(QMainWindow):
             self.crawler = core.Crawler(
                 url, max_pages=self.max_pages.value(), max_depth=self.max_depth.value(),
                 same_domain=self.same_domain.isChecked(), urdu_only=self.urdu_only.isChecked(),
+                known=self.store.known_pages(),
                 on_page=lambda p: self.sig.page.emit(p),
                 on_log=lambda m: self.sig.log.emit(m))
         except ValueError as e:
@@ -210,7 +211,9 @@ class Main(QMainWindow):
         def work():
             pages = self.crawler.run()
             self.store.log_job("website", url, len(pages), self.crawler.failed)
-            self.sig.done.emit(f"Finished: {len(pages)} pages, {self.crawler.failed} failed.")
+            self.sig.done.emit(f"Finished: {len(pages)} new pages, "
+                               f"{self.crawler.skipped} already done (skipped), "
+                               f"{self.crawler.failed} failed.")
         threading.Thread(target=work, daemon=True).start()
 
     def _pause(self):
@@ -223,7 +226,8 @@ class Main(QMainWindow):
         if self.crawler: self.crawler.cancelled = True; self.log.appendPlainText("Cancelling…")
 
     def _on_page(self, page):
-        self.pages.append(page)
+        if page.url not in {p.url for p in self.pages}:
+            self.pages.append(page)
         self.store.save_page(page)
         self._refresh()
 

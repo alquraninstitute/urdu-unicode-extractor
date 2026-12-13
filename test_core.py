@@ -43,6 +43,27 @@ def main():
                 assert URDU in out.read_text(encoding="utf-8"), fmt
         data = json.loads((td / "out.json").read_text(encoding="utf-8"))
         assert data["pages"][0]["paragraphs"] == page.paragraphs
+    # Resume: known page with saved links is skipped without fetching,
+    # and only the new page counts.
+    page.links = ["https://example.com/new"]
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        store = core.Store(Path(td) / "r.db")
+        store.save_page(page)
+        assert store.known_pages() == {"https://example.com/": ["https://example.com/new"]}
+    class FakeResp:
+        url = "https://example.com/new"
+        headers = {"Content-Type": "text/html; charset=utf-8"}
+        content = HTML.encode("utf-8")
+        encoding = "utf-8"
+        apparent_encoding = "utf-8"
+        text = HTML
+    crawler = core.Crawler("https://example.com/", max_pages=5, delay=0,
+                           known={"https://example.com/": ["https://example.com/new"]})
+    crawler._robots_ok = lambda url, session=None: True
+    crawler._fetch = lambda session, url: FakeResp()
+    got = crawler.run()
+    assert [g.url for g in got] == ["https://example.com/new"], got
+    assert crawler.skipped == 1 and crawler.failed == 0
     print("ALL TESTS PASS")
 
 if __name__ == "__main__":
