@@ -23,7 +23,7 @@ def main():
             core.validate_url(bad); raise AssertionError(bad)
         except ValueError:
             pass
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         td = Path(td)
         store = core.Store(td / "t.db")
         store.save_page(page); store.save_page(page)  # duplicate ignored
