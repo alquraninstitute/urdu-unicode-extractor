@@ -23,6 +23,13 @@ def main():
             core.validate_url(bad); raise AssertionError(bad)
         except ValueError:
             pass
+    assert core.Crawler._url_variants("https://www.example.com/x")[1] == \
+        "https://example.com/x"
+    assert core.Crawler._url_variants("https://example.com/x")[1] == \
+        "https://www.example.com/x"
+    assert "UrduUnicodeExtractor" in core.BROWSER_HEADERS["User-Agent"]
+    assert "403" in core.Crawler.friendly_error(
+        "https://example.com/", Exception("403 Client Error"))
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         td = Path(td)
         store = core.Store(td / "t.db")

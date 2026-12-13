@@ -10,7 +10,30 @@ from xml.sax.saxutils import escape as xml_escape
 
 APP_NAME = "Urdu Unicode Extractor"
 ORG = "MEEM ONLINE ACADEMY"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
+
+# Many Urdu websites sit behind a firewall that rejects unknown/minimal
+# clients with 403 or a dropped connection. Send the same ordinary headers
+# a desktop browser sends, while still identifying this tool honestly in
+# the User-Agent. This does not bypass logins, paywalls or CAPTCHAs.
+BROWSER_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "Chrome/131.0.0.0 Safari/537.36 "
+                   "UrduUnicodeExtractor/1.0.1 (MEEM ONLINE ACADEMY)"),
+    "Accept": ("text/html,application/xhtml+xml,application/xml;q=0.9,"
+               "image/avif,image/webp,*/*;q=0.8"),
+    "Accept-Language": "ur-PK,ur;q=0.9,en;q=0.8",
+    # No "br": requests cannot decode Brotli without an extra package,
+    # and advertising it makes some sites return unreadable binary.
+    "Accept-Encoding": "gzip, deflate",
+    "Connection": "keep-alive",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
+}
 
 ARABIC = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
 URDU_SPECIFIC = set("ٹڈڑےھۃؤئیں")  # letters typical of Urdu
@@ -78,16 +101,22 @@ def validate_url(url: str) -> str:
         infos = socket.getaddrinfo(host, None)
     except socket.gaierror as e:
         raise ValueError(f"Cannot resolve host: {host}") from e
+    blocked = [ipaddress.ip_network(n) for n in (
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
+        "169.254.0.0/16", "0.0.0.0/8", "::1/128", "fe80::/10", "fc00::/7")]
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+        # Note: ip.is_private also flags CGNAT/benchmark ranges that some
+        # ISPs and DNS proxies legitimately return for public sites, so
+        # block the actual internal ranges explicitly instead.
+        if any(ip in net for net in blocked):
             raise ValueError("Private/internal addresses are blocked.")
     return url.strip()
 
 # ---------- Crawler ----------
 class Crawler:
     def __init__(self, start_url, max_pages=500, max_depth=5, same_domain=True,
-                 delay=0.5, timeout=15, urdu_only=True, on_page=None, on_log=None):
+                 delay=1.0, timeout=25, urdu_only=True, on_page=None, on_log=None):
         self.start = validate_url(start_url)
         self.max_pages, self.max_depth = max_pages, max_depth
         self.same_domain, self.delay, self.timeout = same_domain, delay, timeout
@@ -100,18 +129,136 @@ class Crawler:
         self.failed = 0
         self._rp = None
 
-    def _robots_ok(self, url):
+    def _robots_ok(self, url, session=None):
         if self._rp is None:
             p = urlparse(self.start)
+            robots_url = f"{p.scheme}://{p.netloc}/robots.txt"
             self._rp = urllib.robotparser.RobotFileParser()
-            self._rp.set_url(f"{p.scheme}://{p.netloc}/robots.txt")
+            self._rp.set_url(robots_url)
             try:
-                self._rp.read()
+                if session is not None:
+                    r = session.get(robots_url, timeout=self.timeout)
+                    if r.status_code == 200:
+                        self._rp.parse(r.text.splitlines())
+                    elif r.status_code in (401, 403):
+                        self._rp = False  # no readable rules; do not block
+                    else:
+                        self._rp.parse([])
+                else:
+                    self._rp.read()
             except Exception:
                 self._rp = False
         if not self._rp:
             return True
         return self._rp.can_fetch("UrduUnicodeExtractor", url)
+
+    @staticmethod
+    def _url_variants(url):
+        """Original URL, then www/non-www twin (some hosts only answer one)."""
+        variants = [url]
+        p = urlparse(url)
+        host = p.hostname or ""
+        twin = host[4:] if host.startswith("www.") else "www." + host
+        netloc = twin + (f":{p.port}" if p.port else "")
+        variants.append(p._replace(netloc=netloc).geturl())
+        return variants
+
+    def _fetch(self, session, url):
+        """GET with retries. Raises the last error if every attempt fails."""
+        import requests
+        last_error = None
+        for attempt, candidate in enumerate(
+                [u for v in self._url_variants(url) for u in (v, v)]):
+            if self.cancelled:
+                break
+            try:
+                p = urlparse(candidate)
+                headers = {"Referer": f"{p.scheme}://{p.netloc}/"}
+                r = session.get(candidate, timeout=self.timeout,
+                                headers=headers, allow_redirects=True)
+                if r.status_code == 429:
+                    wait = int(r.headers.get("Retry-After", "10") or 10)
+                    self.on_log(f"Site asked to slow down (429); waiting {wait}s…")
+                    time.sleep(min(wait, 60))
+                    last_error = requests.HTTPError(
+                        f"429 Too Many Requests for url: {candidate}", response=r)
+                    continue
+                if r.status_code in (403, 406, 503) and attempt < 3:
+                    self.on_log(f"Site replied {r.status_code}; retrying…")
+                    time.sleep(2 + attempt * 2)
+                    last_error = requests.HTTPError(
+                        f"{r.status_code} Client Error for url: {candidate}",
+                        response=r)
+                    continue
+                r.raise_for_status()
+                return r
+            except requests.RequestException as e:
+                last_error = e
+                if attempt < 3:
+                    self.on_log(f"Connection problem; retrying ({attempt + 1}/3)…")
+                    time.sleep(2 + attempt * 2)
+        raise last_error or RuntimeError(f"Could not fetch {url}")
+
+    def _browser_fetch(self, url):
+        """Fallback: load the page in the user's own installed Edge/Chrome
+        (headless) and return its HTML. Some sites (LiteSpeed/Imunify)
+        only answer a real browser that runs JavaScript; a plain request
+        gets 403/503 or a dropped connection. robots.txt is still checked
+        before this is called, and no login/paywall is bypassed."""
+        import os, shutil, subprocess, tempfile
+        candidates = [shutil.which(n) for n in
+                      ("msedge", "chrome", "chromium", "google-chrome")]
+        for base in (os.environ.get("PROGRAMFILES", ""),
+                     os.environ.get("PROGRAMFILES(X86)", ""),
+                     os.environ.get("LOCALAPPDATA", "")):
+            if base:
+                candidates += [
+                    os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe"),
+                    os.path.join(base, "Google", "Chrome", "Application", "chrome.exe"),
+                ]
+        exe = next((c for c in candidates if c and os.path.exists(c)), None)
+        if not exe:
+            return None
+        self.on_log("Trying your installed browser (Edge/Chrome)…")
+        try:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+                out = subprocess.run(
+                    [exe, "--headless=new", "--disable-gpu",
+                     "--no-first-run", "--lang=ur-PK",
+                     f"--user-data-dir={td}",
+                     "--virtual-time-budget=20000", "--dump-dom", url],
+                    capture_output=True, timeout=90)
+            html_text = out.stdout.decode("utf-8", errors="ignore")
+        except Exception:
+            return None
+        if len(html_text) < 500:
+            return None
+        if "503 Service Unavailable" in html_text and not ARABIC.search(html_text):
+            return None
+        return html_text
+
+    @staticmethod
+    def friendly_error(url, e):
+        text = str(e)
+        if "403" in text:
+            return (f"FAILED {url}: the website blocked the request (403). "
+                    "Open the page in your browser to confirm it loads, keep "
+                    "'Same domain only' ticked, and try a single inner page "
+                    "link instead of the homepage. If it still blocks, the "
+                    "site does not allow automated access.")
+        if "10054" in text or "Connection aborted" in text or "reset" in text.lower():
+            return (f"FAILED {url}: the website closed the connection. "
+                    "Check your internet, wait a minute and try again, or "
+                    "try the same link without www.")
+        if "503" in text:
+            return (f"FAILED {url}: the website is busy or blocking "
+                    "automated access (503), even through your browser. "
+                    "Wait a few minutes and try again with Max pages 5, "
+                    "or paste a single inner page link.")
+        if "429" in text:
+            return (f"FAILED {url}: too many requests (429). "
+                    "Wait a few minutes and use fewer Max pages.")
+        return f"FAILED {url}: {e}"
 
     def run(self):
         import requests
@@ -119,31 +266,40 @@ class Crawler:
         queue = [(self.start, 0)]
         seen = {self.start}
         session = requests.Session()
-        session.headers["User-Agent"] = "UrduUnicodeExtractor/1.0 (MEEM ONLINE ACADEMY)"
+        session.headers.update(BROWSER_HEADERS)
         while queue and len(self.pages) < self.max_pages and not self.cancelled:
             while self.paused and not self.cancelled:
                 time.sleep(0.2)
             url, depth = queue.pop(0)
-            if not self._robots_ok(url):
+            if not self._robots_ok(url, session):
                 self.on_log(f"robots.txt blocks: {url}")
                 continue
             try:
                 validate_url(url)
-                r = session.get(url, timeout=self.timeout)
-                r.raise_for_status()
-                if "text/html" not in r.headers.get("Content-Type", "text/html"):
-                    continue
-                if len(r.content) > 10 * 1024 * 1024:
-                    self.on_log(f"Too large, skipped: {url}")
-                    continue
-                r.encoding = r.encoding or "utf-8"
-                page = extract_from_html(r.text, url, self.urdu_only)
+                try:
+                    r = self._fetch(session, url)
+                except Exception as fetch_error:
+                    html_text = self._browser_fetch(url)
+                    if not html_text:
+                        raise fetch_error
+                    r = None
+                if r is not None:
+                    ctype = r.headers.get("Content-Type", "text/html").lower()
+                    if ctype and "html" not in ctype and "text/plain" not in ctype:
+                        continue
+                    if len(r.content) > 10 * 1024 * 1024:
+                        self.on_log(f"Too large, skipped: {url}")
+                        continue
+                    if not r.encoding or r.encoding.lower() in ("iso-8859-1",):
+                        r.encoding = r.apparent_encoding or "utf-8"
+                    html_text = r.text
+                page = extract_from_html(html_text, url, self.urdu_only)
                 self.pages.append(page)
                 self.on_page(page)
                 self.on_log(f"OK {url} — {len(page.paragraphs)} paragraphs")
                 if depth < self.max_depth:
                     from bs4 import BeautifulSoup
-                    for a in BeautifulSoup(r.text, "html.parser").find_all("a", href=True):
+                    for a in BeautifulSoup(html_text, "html.parser").find_all("a", href=True):
                         nxt = urljoin(url, a["href"]).split("#")[0]
                         if nxt in seen or not nxt.startswith("http"):
                             continue
@@ -153,7 +309,7 @@ class Crawler:
                         queue.append((nxt, depth + 1))
             except Exception as e:
                 self.failed += 1
-                self.on_log(f"FAILED {url}: {e}")
+                self.on_log(self.friendly_error(url, e))
             if self.delay:
                 time.sleep(self.delay)
         return self.pages

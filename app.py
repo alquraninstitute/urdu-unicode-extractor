@@ -111,6 +111,11 @@ class Main(QMainWindow):
             if gold: b.setObjectName("gold")
             b.clicked.connect(fn); btns.addWidget(b)
         btns.addStretch(1); v.addLayout(btns)
+        tip = QLabel("Tip: first test with Max pages 5. Keep 'Same domain only' "
+                     "ticked. You may paste a single inner page link too — "
+                     "its Urdu text will be extracted. Only extract content "
+                     "you are authorized to reuse.")
+        tip.setWordWrap(True); v.addWidget(tip)
         self.log = QPlainTextEdit(); self.log.setReadOnly(True)
         v.addWidget(self.log, 1)
         return w
@@ -190,6 +195,9 @@ class Main(QMainWindow):
         url = self.url.text().strip()
         if not url:
             QMessageBox.warning(self, "URL", "Enter a website URL first."); return
+        if not url.lower().startswith(("http://", "https://")):
+            url = "https://" + url
+            self.url.setText(url)
         try:
             self.crawler = core.Crawler(
                 url, max_pages=self.max_pages.value(), max_depth=self.max_depth.value(),
