@@ -111,6 +111,10 @@ class Main(QMainWindow):
             if gold: b.setObjectName("gold")
             b.clicked.connect(fn); btns.addWidget(b)
         btns.addStretch(1); v.addLayout(btns)
+        self.url_filter = QLineEdit()
+        self.url_filter.setPlaceholderText(
+            "Only save pages whose URL contains (optional), e.g. /fatwa/")
+        v.addWidget(self.url_filter)
         tip = QLabel("Tip: first test with Max pages 5. Keep 'Same domain only' "
                      "ticked. You may paste a single inner page link too — "
                      "its Urdu text will be extracted. Only extract content "
@@ -202,7 +206,7 @@ class Main(QMainWindow):
             self.crawler = core.Crawler(
                 url, max_pages=self.max_pages.value(), max_depth=self.max_depth.value(),
                 same_domain=self.same_domain.isChecked(), urdu_only=self.urdu_only.isChecked(),
-                known=self.store.known_pages(),
+                known=self.store.known_pages(), url_filter=self.url_filter.text(),
                 on_page=lambda p: self.sig.page.emit(p),
                 on_log=lambda m: self.sig.log.emit(m))
         except ValueError as e:

@@ -64,6 +64,20 @@ def main():
     got = crawler.run()
     assert [g.url for g in got] == ["https://example.com/new"], got
     assert crawler.skipped == 1 and crawler.failed == 0
+    # URL filter: index page is traversed but not saved/counted.
+    index_html = '<html><body><a href="/fatwa/1">x</a></body></html>'
+    def fake_fetch(session, url):
+        r = FakeResp()
+        r.url = url
+        r.text = index_html if url.endswith("/index") else HTML
+        r.content = r.text.encode("utf-8")
+        return r
+    c2 = core.Crawler("https://example.com/index", max_pages=5, delay=0,
+                      url_filter="/fatwa/")
+    c2._robots_ok = lambda url, session=None: True
+    c2._fetch = fake_fetch
+    got2 = c2.run()
+    assert [g.url for g in got2] == ["https://example.com/fatwa/1"], got2
     print("ALL TESTS PASS")
 
 if __name__ == "__main__":

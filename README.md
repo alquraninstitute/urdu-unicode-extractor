@@ -8,7 +8,7 @@ blocks private/internal addresses, and never bypasses logins or paywalls.
 
 ## Features
 - Website Scanner: URL crawl with max pages/depth, same-domain, Urdu-only,
-  start / pause / resume / cancel, live log. Version 1.0.2 sends ordinary
+  start / pause / resume / cancel, live log. Version 1.0.3 sends ordinary
   browser headers, retries dropped connections, tries the www/non-www
   twin, and falls back to your installed Edge/Chrome for sites that only
   answer a real browser (403/503/connection reset fixes). Resume: pages already extracted in earlier runs are skipped (their saved links are walked to reach new pages), so a large site can be extracted in batches — run again with a bigger Max pages and only new pages count.

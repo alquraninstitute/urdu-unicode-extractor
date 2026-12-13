@@ -10,7 +10,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 APP_NAME = "Urdu Unicode Extractor"
 ORG = "MEEM ONLINE ACADEMY"
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 
 # Many Urdu websites sit behind a firewall that rejects unknown/minimal
 # clients with 403 or a dropped connection. Send the same ordinary headers
@@ -20,7 +20,7 @@ BROWSER_HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                    "AppleWebKit/537.36 (KHTML, like Gecko) "
                    "Chrome/131.0.0.0 Safari/537.36 "
-                   "UrduUnicodeExtractor/1.0.2 (MEEM ONLINE ACADEMY)"),
+                   "UrduUnicodeExtractor/1.0.3 (MEEM ONLINE ACADEMY)"),
     "Accept": ("text/html,application/xhtml+xml,application/xml;q=0.9,"
                "image/avif,image/webp,*/*;q=0.8"),
     "Accept-Language": "ur-PK,ur;q=0.9,en;q=0.8",
@@ -118,7 +118,7 @@ def validate_url(url: str) -> str:
 class Crawler:
     def __init__(self, start_url, max_pages=500, max_depth=5, same_domain=True,
                  delay=1.0, timeout=25, urdu_only=True, on_page=None, on_log=None,
-                 known=None):
+                 known=None, url_filter=""):
         self.start = validate_url(start_url)
         self.max_pages, self.max_depth = max_pages, max_depth
         self.same_domain, self.delay, self.timeout = same_domain, delay, timeout
@@ -132,6 +132,7 @@ class Crawler:
         self.skipped = 0
         # url -> outgoing links, from earlier runs (resume support)
         self.known = known or {}
+        self.url_filter = (url_filter or "").strip()
         self._rp = None
 
     def _robots_ok(self, url, session=None):
@@ -337,7 +338,14 @@ class Crawler:
                     html_text = r.text
                 page = extract_from_html(html_text, url, self.urdu_only)
                 page.links = self._page_links(html_text, url)
-                if url in self.known:
+                if self.url_filter and self.url_filter not in url:
+                    # Index/list page: follow its links, do not save/count it.
+                    if depth < self.max_depth or url in self.known:
+                        self._enqueue(page.links, domain, seen, queue, depth + 1)
+                elif not page.paragraphs:
+                    if depth < self.max_depth:
+                        self._enqueue(page.links, domain, seen, queue, depth + 1)
+                elif url in self.known:
                     # Extracted by an older version without saved links:
                     # keep the links for next time, do not count it again.
                     self.skipped += 1
