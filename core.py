@@ -2,15 +2,16 @@
 Extract. Preserve. Export. Only process content you are authorized to reuse."""
 import csv, hashlib, html, io, ipaddress, json, re, socket, sqlite3, time
 import unicodedata, urllib.robotparser
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dc_replace
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import (parse_qsl, quote, unquote, urlencode, urljoin,
+                          urlparse, urlunparse)
 from xml.sax.saxutils import escape as xml_escape
 
 APP_NAME = "Urdu Unicode Extractor"
 ORG = "MEEM ONLINE ACADEMY"
-VERSION = "1.0.3"
+VERSION = "1.0.4"
 
 # Many Urdu websites sit behind a firewall that rejects unknown/minimal
 # clients with 403 or a dropped connection. Send the same ordinary headers
@@ -20,7 +21,7 @@ BROWSER_HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                    "AppleWebKit/537.36 (KHTML, like Gecko) "
                    "Chrome/131.0.0.0 Safari/537.36 "
-                   "UrduUnicodeExtractor/1.0.3 (MEEM ONLINE ACADEMY)"),
+                   f"UrduUnicodeExtractor/{VERSION} (MEEM ONLINE ACADEMY)"),
     "Accept": ("text/html,application/xhtml+xml,application/xml;q=0.9,"
                "image/avif,image/webp,*/*;q=0.8"),
     "Accept-Language": "ur-PK,ur;q=0.9,en;q=0.8",
@@ -53,6 +54,71 @@ def is_urdu(text: str, threshold: float = 0.5) -> bool:
 
 def looks_urdu_not_arabic(text: str) -> bool:
     return any(c in URDU_SPECIFIC for c in text)
+
+# ---------- Canonical URLs (resume / de-duplication) ----------
+# Tracking parameters that never change which page is shown. Dropping them
+# (plus www/https/trailing-slash differences) means the same page reached
+# through different-looking links is recognised as ONE page everywhere:
+# known/seen checks, the frontier queue and exports.
+TRACKING_PARAMS = {
+    "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "mc_cid",
+    "mc_eid", "igshid", "yclid", "_ga", "_gl", "vero_id", "oly_enc_id",
+    "oly_anon_id", "__s", "rb_clickid", "s_cid", "mkt_tok",
+}
+
+def canonical_url(url: str) -> str:
+    """One stable spelling per page: https, lower-case host without www,
+    no default port, no trailing slash (except root), no fragment, no
+    tracking parameters, remaining query parameters sorted.
+    Non-http values (file paths for OCR/PDF pages) pass through unchanged."""
+    raw = (url or "").strip()
+    if not raw:
+        return raw
+    if "://" not in raw:
+        # Bare host/path typed by the user; a local file path has no dot
+        # in its first segment and is left alone.
+        first = raw.split("/")[0]
+        if "." not in first or " " in raw or "\\" in raw:
+            return raw
+        raw = "https://" + raw
+    p = urlparse(raw)
+    if p.scheme.lower() not in ("http", "https") or not p.hostname:
+        return raw
+    host = p.hostname.lower().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    try:
+        port = p.port
+    except ValueError:
+        port = None
+    netloc = host
+    if port and port not in (80, 443):
+        netloc = f"{host}:{port}"
+    path = re.sub(r"/{2,}", "/", unquote(p.path or "/"))
+    # Resolve "." / ".." segments without touching the rest of the path.
+    parts = []
+    for seg in path.split("/"):
+        if seg == "..":
+            if parts:
+                parts.pop()
+        elif seg not in ("", "."):
+            parts.append(seg)
+    path = "/" + "/".join(parts)
+    path = quote(path, safe="/:@!$&'()*+,;=-._~%")
+    query_items = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
+                   if not k.lower().startswith("utm_")
+                   and k.lower() not in TRACKING_PARAMS]
+    query = urlencode(sorted(query_items))
+    return urlunparse(("https", netloc, path, "", query, ""))
+
+def _canonical_links(links):
+    out, seen = [], set()
+    for link in links or []:
+        c = canonical_url(link)
+        if c.startswith("http") and c not in seen:
+            seen.add(c)
+            out.append(c)
+    return out
 
 @dataclass
 class Page:
@@ -87,7 +153,7 @@ def extract_from_html(html_text: str, url: str = "", urdu_only: bool = True) -> 
             continue
         seen.add(key)
         paras.append(text)
-    return Page(url=url, title=title, paragraphs=paras,
+    return Page(url=canonical_url(url), title=title, paragraphs=paras,
                 extracted_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
 
 # ---------- URL safety ----------
@@ -118,8 +184,9 @@ def validate_url(url: str) -> str:
 class Crawler:
     def __init__(self, start_url, max_pages=500, max_depth=5, same_domain=True,
                  delay=1.0, timeout=25, urdu_only=True, on_page=None, on_log=None,
-                 known=None, url_filter=""):
-        self.start = validate_url(start_url)
+                 known=None, url_filter="", initial_queue=None,
+                 on_checkpoint=None):
+        self.start = canonical_url(validate_url(start_url))
         self.max_pages, self.max_depth = max_pages, max_depth
         self.same_domain, self.delay, self.timeout = same_domain, delay, timeout
         self.urdu_only = urdu_only
@@ -130,9 +197,39 @@ class Crawler:
         self.pages = []
         self.failed = 0
         self.skipped = 0
-        # url -> outgoing links, from earlier runs (resume support)
-        self.known = known or {}
+        # canonical url -> outgoing links, from earlier runs (resume).
+        # A value of [] means "extracted, genuinely no outgoing links":
+        # skip it completely. A value of None means "extracted (e.g.
+        # seeded from an old export file) but links unknown": fetch it
+        # once only to harvest links, never count/export it again.
+        self.known = {}
+        for url, links in (known or {}).items():
+            key = canonical_url(url)
+            if not key.startswith("http"):
+                continue
+            if links is None:
+                self.known.setdefault(key, None)
+            else:
+                merged = _canonical_links(
+                    list(self.known.get(key) or []) + list(links))
+                self.known[key] = merged
         self.url_filter = (url_filter or "").strip()
+        # Saved frontier from an earlier run: [(url, depth), ...] or
+        # [{"url":…, "depth":…}, …]. Crawling continues from there.
+        self.initial_queue = []
+        for entry in initial_queue or []:
+            if isinstance(entry, dict):
+                q_url, q_depth = entry.get("url", ""), entry.get("depth", 0)
+            else:
+                q_url, q_depth = entry[0], (entry[1] if len(entry) > 1 else 0)
+            q_url = canonical_url(q_url)
+            if q_url.startswith("http"):
+                self.initial_queue.append((q_url, max(0, int(q_depth or 0))))
+        # Called with the remaining queue [(url, depth), ...] when the
+        # run ends, hits max_pages or is cancelled (and periodically),
+        # so the frontier can be saved and resumed later. An empty list
+        # means nothing is left.
+        self.on_checkpoint = on_checkpoint
         self._rp = None
 
     def _robots_ok(self, url, session=None):
@@ -268,9 +365,10 @@ class Crawler:
 
     def _enqueue(self, links, domain, seen, queue, depth):
         for nxt in links:
+            nxt = canonical_url(nxt)
             if nxt in seen or not nxt.startswith("http"):
                 continue
-            if self.same_domain and urlparse(nxt).netloc != domain:
+            if self.same_domain and (urlparse(nxt).hostname or "") != domain:
                 continue
             seen.add(nxt)
             queue.append((nxt, depth))
@@ -280,34 +378,74 @@ class Crawler:
         from bs4 import BeautifulSoup
         links, seen = [], set()
         for a in BeautifulSoup(html_text, "html.parser").find_all("a", href=True):
-            nxt = urljoin(url, a["href"]).split("#")[0]
+            nxt = canonical_url(urljoin(url, a["href"]))
             if nxt.startswith("http") and nxt not in seen:
                 seen.add(nxt)
                 links.append(nxt)
         return links
 
+    def _checkpoint(self, queue):
+        if self.on_checkpoint is None:
+            return
+        try:
+            self.on_checkpoint([(u, d) for u, d in queue])
+        except Exception as e:  # saving the frontier must not kill a run
+            self.on_log(f"Could not save resume queue: {e}")
+
     def run(self):
         import requests
-        domain = urlparse(self.start).netloc
+        domain = urlparse(self.start).hostname or ""
+        # Start page first (discovers newly linked pages), then the saved
+        # frontier queue from where the last run stopped.
         queue = [(self.start, 0)]
         seen = {self.start}
+        for q_url, q_depth in self.initial_queue:
+            if q_url in seen:
+                continue
+            if self.same_domain and (urlparse(q_url).hostname or "") != domain:
+                continue
+            seen.add(q_url)
+            queue.append((q_url, q_depth))
         session = requests.Session()
         session.headers.update(BROWSER_HEADERS)
         if self.known:
             self.on_log(f"Resume: {len(self.known)} pages already extracted "
                         "will be skipped; only new pages count.")
+        if self.initial_queue:
+            self.on_log(f"Resume: continuing from saved queue "
+                        f"({len(queue) - 1} pages waiting).")
+        try:
+            self._run_queue(queue, seen, domain, session)
+        finally:
+            # End / max_pages / cancel / error: save whatever is left so
+            # the next run continues exactly from here. Empty = finished.
+            self._checkpoint(queue)
+        if self.skipped:
+            self.on_log(f"Skipped {self.skipped} already-extracted pages in total.")
+        if queue:
+            self.on_log(f"{len(queue)} pages still in queue — saved for "
+                        "resume; run again to continue from there.")
+        return self.pages
+
+    def _run_queue(self, queue, seen, domain, session):
         while queue and len(self.pages) < self.max_pages and not self.cancelled:
             while self.paused and not self.cancelled:
                 time.sleep(0.2)
+            if self.cancelled:
+                break
             url, depth = queue.pop(0)
+            url = canonical_url(url)
             known_links = self.known.get(url)
-            if known_links:
-                # Already extracted in an earlier run: walk its saved
-                # links to reach new pages without fetching it again.
+            if known_links is not None:
+                # Already extracted in an earlier run (an empty link list
+                # counts too): walk its saved links to reach new pages
+                # without fetching it again. Depth does NOT increase
+                # while walking known pages, so a long chain of old
+                # pages cannot exhaust max_depth before new pages.
                 self.skipped += 1
                 if self.skipped % 100 == 0:
                     self.on_log(f"Skipped {self.skipped} already-extracted pages…")
-                self._enqueue(known_links, domain, seen, queue, depth + 1)
+                self._enqueue(known_links, domain, seen, queue, depth)
                 continue
             if not self._robots_ok(url, session):
                 self.on_log(f"robots.txt blocks: {url}")
@@ -317,6 +455,8 @@ class Crawler:
                 try:
                     r = self._fetch(session, url)
                 except Exception as fetch_error:
+                    if self.cancelled:
+                        raise
                     html_text = self._browser_fetch(url)
                     if not html_text:
                         raise fetch_error
@@ -338,33 +478,43 @@ class Crawler:
                     html_text = r.text
                 page = extract_from_html(html_text, url, self.urdu_only)
                 page.links = self._page_links(html_text, url)
+                # Walking a known page (links were unknown, e.g. seeded
+                # from an old export) does not increase depth.
+                child_depth = depth if url in self.known else depth + 1
                 if self.url_filter and self.url_filter not in url:
                     # Index/list page: follow its links, do not save/count it.
                     if depth < self.max_depth or url in self.known:
-                        self._enqueue(page.links, domain, seen, queue, depth + 1)
+                        self._enqueue(page.links, domain, seen, queue, child_depth)
+                        if url in self.known:
+                            self.on_page(page)  # save harvested links
+                elif url in self.known:
+                    # Already extracted, links were unknown: keep the
+                    # links for next time, do not count/export it again.
+                    self.skipped += 1
+                    self.known[url] = page.links
+                    self.on_page(page)
+                    self._enqueue(page.links, domain, seen, queue, child_depth)
                 elif not page.paragraphs:
                     if depth < self.max_depth:
-                        self._enqueue(page.links, domain, seen, queue, depth + 1)
-                elif url in self.known:
-                    # Extracted by an older version without saved links:
-                    # keep the links for next time, do not count it again.
-                    self.skipped += 1
-                    self.on_page(page)
-                    self._enqueue(page.links, domain, seen, queue, depth + 1)
+                        self._enqueue(page.links, domain, seen, queue, child_depth)
                 else:
                     self.pages.append(page)
+                    self.known[url] = page.links
                     self.on_page(page)
                     self.on_log(f"OK {url} — {len(page.paragraphs)} paragraphs")
                     if depth < self.max_depth:
-                        self._enqueue(page.links, domain, seen, queue, depth + 1)
+                        self._enqueue(page.links, domain, seen, queue, child_depth)
+                    if len(self.pages) % 50 == 0:
+                        self._checkpoint(queue)
             except Exception as e:
+                if self.cancelled:
+                    # Put the interrupted page back so resume retries it.
+                    queue.insert(0, (url, depth))
+                    break
                 self.failed += 1
                 self.on_log(self.friendly_error(url, e))
             if self.delay:
                 time.sleep(self.delay)
-        if self.skipped:
-            self.on_log(f"Skipped {self.skipped} already-extracted pages in total.")
-        return self.pages
 
 # ---------- OCR / documents ----------
 def extract_document(path: str) -> Page:
@@ -405,6 +555,18 @@ def extract_document(path: str) -> Page:
 def export_pages(pages, fmt: str, dest: str) -> str:
     fmt = fmt.lower()
     dest = str(dest)
+    # De-duplicate by canonical URL: www/non-www, http/https, tracking
+    # parameters or a trailing slash must never export a page twice.
+    deduped, seen_urls = [], set()
+    for pg in pages:
+        key = canonical_url(pg.url)
+        if key.startswith("http"):
+            if key in seen_urls:
+                continue
+            seen_urls.add(key)
+            pg = dc_replace(pg, url=key)
+        deduped.append(pg)
+    pages = deduped
     if fmt == "txt":
         lines = [f"{APP_NAME} — {ORG}", "Extract. Preserve. Export.", ""]
         for pg in pages:
@@ -414,7 +576,10 @@ def export_pages(pages, fmt: str, dest: str) -> str:
         data = {"app": APP_NAME, "org": ORG, "version": VERSION,
                 "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "pages": [{"title": p.title, "url": p.url, "source_type": p.source_type,
-                           "extracted_at": p.extracted_at, "paragraphs": p.paragraphs}
+                           "extracted_at": p.extracted_at, "paragraphs": p.paragraphs,
+                           # Links let a later Import seed resume fully
+                           # (known pages can be walked without refetching).
+                           "links": _canonical_links(getattr(p, "links", []))}
                           for p in pages]}
         Path(dest).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     elif fmt == "csv":
@@ -479,39 +644,273 @@ class Store:
           finished_at TEXT, pages INTEGER, failed INTEGER);
         CREATE TABLE IF NOT EXISTS exports(
           id INTEGER PRIMARY KEY, fmt TEXT, dest TEXT, created_at TEXT);
+        CREATE TABLE IF NOT EXISTS frontier(
+          url TEXT PRIMARY KEY, depth INTEGER, start_url TEXT, saved_at TEXT);
         """)
         cols = [r[1] for r in self.conn.execute("PRAGMA table_info(pages)")]
         if "links" not in cols:
             self.conn.execute("ALTER TABLE pages ADD COLUMN links TEXT DEFAULT '[]'")
+        if "exported_at" not in cols:
+            # NULL = not exported yet. Export Center exports only these
+            # by default, so old pages never repeat in a new export.
+            # Pre-1.0.4 pages start as NULL on purpose: importing the
+            # last old export file marks exactly those pages exported.
+            self.conn.execute("ALTER TABLE pages ADD COLUMN exported_at TEXT")
+        self.conn.commit()
+        self._canonicalize_stored_urls()
+
+    def _canonicalize_stored_urls(self):
+        """Rewrite stored website URLs to canonical spelling where that
+        does not collide with another row (collisions are merged on
+        read instead, so no data is ever deleted here)."""
+        rows = list(self.conn.execute(
+            "SELECT id,url FROM pages WHERE source_type='website'"))
+        existing = {r[1] for r in rows}
+        for pid, url in rows:
+            canon = canonical_url(url or "")
+            if canon != url and canon not in existing:
+                self.conn.execute("UPDATE pages SET url=? WHERE id=?",
+                                  (canon, pid))
+                existing.discard(url)
+                existing.add(canon)
         self.conn.commit()
 
     def known_pages(self):
-        """url -> outgoing links, for resume (skip already-extracted)."""
+        """canonical url -> outgoing links, for resume.
+
+        []   = extracted, genuinely no outgoing links (skip completely)
+        None = extracted but links unknown, e.g. seeded by importing an
+               old export file (fetch once to harvest links only)."""
         known = {}
         for url, links in self.conn.execute(
                 "SELECT url, links FROM pages WHERE source_type='website'"):
+            key = canonical_url(url or "")
+            if not key.startswith("http"):
+                continue
+            if links is None:
+                known.setdefault(key, None)
+                continue
             try:
-                known[url] = json.loads(links or "[]")
+                parsed = _canonical_links(json.loads(links or "[]"))
             except Exception:
-                known[url] = []
+                parsed = []
+            if known.get(key):
+                parsed = _canonical_links(known[key] + parsed)
+            known[key] = parsed
         return known
 
     def save_page(self, page: Page):
+        if (page.url or "").startswith("http"):
+            page.url = canonical_url(page.url)
+        links = _canonical_links(getattr(page, "links", []) or [])
         fp = hashlib.sha256((page.url + "\n".join(page.paragraphs)).encode()).hexdigest()
         cur = self.conn.execute(
             "INSERT OR IGNORE INTO pages(url,title,source_type,status,extracted_at,fingerprint,links)"
             " VALUES(?,?,?,?,?,?,?)",
             (page.url, page.title, page.source_type, page.status, page.extracted_at, fp,
-             json.dumps(getattr(page, "links", []) or [])))
-        if not cur.rowcount and getattr(page, "links", None):
-            # Duplicate page: still refresh its saved links for resume.
-            self.conn.execute("UPDATE pages SET links=? WHERE url=?",
-                              (json.dumps(page.links), page.url))
+             json.dumps(links)))
+        if not cur.rowcount:
+            # Duplicate page (same fingerprint, or same canonical URL
+            # saved by an older version): refresh its saved links for
+            # resume, but never wipe known links with an empty list
+            # unless they were unknown (NULL, imported seed).
+            row = self.conn.execute(
+                "SELECT id,links FROM pages WHERE fingerprint=? OR url=? "
+                "ORDER BY id LIMIT 1", (fp, page.url)).fetchone()
+            if row and (links or row[1] is None):
+                self.conn.execute("UPDATE pages SET links=? WHERE id=?",
+                                  (json.dumps(links), row[0]))
         if cur.lastrowid and cur.rowcount:
             pid = cur.lastrowid
             self.conn.executemany("INSERT INTO paragraphs(page_id,text) VALUES(?,?)",
                                   [(pid, t) for t in page.paragraphs])
         self.conn.commit()
+
+    # ----- export tracking: only NEW pages by default -----
+    def _pages_where(self, where="", params=()):
+        pages, seen_urls = [], set()
+        for row in self.conn.execute(
+                "SELECT id,url,title,source_type,status,extracted_at,links "
+                f"FROM pages {where} ORDER BY id", params):
+            url = canonical_url(row[1] or "")
+            if url.startswith("http"):
+                if url in seen_urls:
+                    continue  # www/non-www duplicate row: export once
+                seen_urls.add(url)
+            paras = [r[0] for r in self.conn.execute(
+                "SELECT COALESCE(edited_text,text) FROM paragraphs WHERE page_id=? ORDER BY id",
+                (row[0],))]
+            try:
+                links = _canonical_links(json.loads(row[6] or "[]"))
+            except Exception:
+                links = []
+            pages.append(Page(url=url, title=row[2], paragraphs=paras,
+                              source_type=row[3], status=row[4],
+                              extracted_at=row[5], links=links))
+        return pages
+
+    def all_pages(self):
+        return self._pages_where()
+
+    def unexported_pages(self):
+        """Pages never exported yet — the Export Center default."""
+        return self._pages_where(
+            "WHERE exported_at IS NULL OR exported_at=''")
+
+    def unexported_count(self):
+        # URL-only scan (no paragraphs) so the UI can refresh it often.
+        seen = set()
+        for (url,) in self.conn.execute(
+                "SELECT url FROM pages WHERE exported_at IS NULL "
+                "OR exported_at=''"):
+            seen.add(canonical_url(url or ""))
+        return len(seen)
+
+    def known_count(self):
+        seen = set()
+        for (url,) in self.conn.execute(
+                "SELECT url FROM pages WHERE source_type='website'"):
+            key = canonical_url(url or "")
+            if key.startswith("http"):
+                seen.add(key)
+        return len(seen)
+
+    def mark_exported(self, urls, when=None):
+        """Mark pages exported (accepts URLs or Page objects, matched
+        by canonical URL). Returns how many rows were updated."""
+        wanted = {canonical_url(getattr(u, "url", u) or "") for u in urls}
+        wanted.discard("")
+        if not wanted:
+            return 0
+        stamp = when or datetime.now(timezone.utc).isoformat(timespec="seconds")
+        updated = 0
+        for pid, url in list(self.conn.execute("SELECT id,url FROM pages")):
+            if canonical_url(url or "") in wanted:
+                cur = self.conn.execute(
+                    "UPDATE pages SET exported_at=? WHERE id=?", (stamp, pid))
+                updated += cur.rowcount
+        self.conn.commit()
+        return updated
+
+    # ----- frontier: saved crawl queue, resume where it stopped -----
+    def save_frontier(self, entries, start_url=""):
+        """Replace the saved queue for this start URL with `entries`
+        ([(url, depth), ...]). Empty entries = crawl finished, clear it."""
+        start_key = canonical_url(start_url) if start_url else ""
+        self.conn.execute("DELETE FROM frontier WHERE start_url=?", (start_key,))
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        best = {}
+        for entry in entries or []:
+            if isinstance(entry, dict):
+                q_url, q_depth = entry.get("url", ""), entry.get("depth", 0)
+            else:
+                q_url, q_depth = entry[0], (entry[1] if len(entry) > 1 else 0)
+            q_url = canonical_url(q_url)
+            if not q_url.startswith("http"):
+                continue
+            q_depth = max(0, int(q_depth or 0))
+            if q_url not in best or q_depth < best[q_url]:
+                best[q_url] = q_depth
+        self.conn.executemany(
+            "INSERT OR REPLACE INTO frontier(url,depth,start_url,saved_at) "
+            "VALUES(?,?,?,?)",
+            [(u, d, start_key, now) for u, d in best.items()])
+        self.conn.commit()
+        return len(best)
+
+    def load_frontier(self, start_url=None):
+        if start_url:
+            rows = self.conn.execute(
+                "SELECT url,depth FROM frontier WHERE start_url=? "
+                "ORDER BY depth,rowid", (canonical_url(start_url),))
+        else:
+            rows = self.conn.execute(
+                "SELECT url,depth FROM frontier ORDER BY depth,rowid")
+        return [(canonical_url(u), int(d or 0)) for u, d in rows]
+
+    def clear_frontier(self, start_url=None):
+        if start_url:
+            self.conn.execute("DELETE FROM frontier WHERE start_url=?",
+                              (canonical_url(start_url),))
+        else:
+            self.conn.execute("DELETE FROM frontier")
+        self.conn.commit()
+
+    def frontier_count(self, start_url=None):
+        if start_url:
+            row = self.conn.execute(
+                "SELECT COUNT(*) FROM frontier WHERE start_url=?",
+                (canonical_url(start_url),)).fetchone()
+        else:
+            row = self.conn.execute("SELECT COUNT(*) FROM frontier").fetchone()
+        return row[0] or 0
+
+    # ----- import an old export: seed known + exported -----
+    def import_export_json(self, path):
+        """Seed resume from a previous JSON export (e.g. an old INFO
+        file, or after changing computers). Every page in the file
+        becomes known (never extracted again) and exported (never in a
+        'new pages only' export again). Pages already in the database
+        are only marked exported; missing pages are inserted with
+        their paragraphs. Returns counts dict."""
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            entries = data.get("pages") or []
+            exported_at = data.get("exported_at") or ""
+        elif isinstance(data, list):
+            entries, exported_at = data, ""
+        else:
+            raise ValueError("This file is not an Urdu Unicode Extractor "
+                             "JSON export.")
+        stamp = exported_at or datetime.now(timezone.utc).isoformat(
+            timespec="seconds")
+        existing = {}
+        for pid, url in self.conn.execute("SELECT id,url FROM pages"):
+            existing.setdefault(canonical_url(url or ""), pid)
+        imported = marked = skipped = 0
+        seen_in_file = set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                skipped += 1
+                continue
+            url = canonical_url(entry.get("url") or "")
+            if not url.startswith("http") or url in seen_in_file:
+                skipped += 1
+                continue
+            seen_in_file.add(url)
+            paragraphs = [str(p) for p in entry.get("paragraphs") or []]
+            links = entry.get("links")
+            links_json = (json.dumps(_canonical_links(links))
+                          if isinstance(links, list) else None)
+            if url in existing:
+                pid = existing[url]
+                self.conn.execute(
+                    "UPDATE pages SET exported_at=? WHERE id=?", (stamp, pid))
+                if links_json is not None:
+                    self.conn.execute(
+                        "UPDATE pages SET links=? WHERE id=? AND links IS NULL",
+                        (links_json, pid))
+                marked += 1
+                continue
+            fp = hashlib.sha256(
+                (url + "\n".join(paragraphs)).encode()).hexdigest()
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO pages(url,title,source_type,status,"
+                "extracted_at,fingerprint,links,exported_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (url, entry.get("title") or "", "website", "ok",
+                 entry.get("extracted_at") or stamp, fp, links_json, stamp))
+            if cur.rowcount and cur.lastrowid:
+                self.conn.executemany(
+                    "INSERT INTO paragraphs(page_id,text) VALUES(?,?)",
+                    [(cur.lastrowid, t) for t in paragraphs])
+                existing[url] = cur.lastrowid
+                imported += 1
+            else:
+                skipped += 1
+        self.conn.commit()
+        return {"total": len(entries), "imported": imported,
+                "marked_exported": marked, "skipped": skipped}
 
     def stats(self):
         q = lambda s: self.conn.execute(s).fetchone()[0] or 0
@@ -522,18 +921,10 @@ class Store:
                          self.conn.execute("SELECT text FROM paragraphs")),
             "ocr": q("SELECT COUNT(*) FROM pages WHERE source_type IN ('ocr','pdf')"),
             "jobs": q("SELECT COUNT(*) FROM jobs"),
+            "known": self.known_count(),
+            "unexported": self.unexported_count(),
+            "frontier": self.frontier_count(),
         }
-
-    def all_pages(self):
-        pages = []
-        for row in self.conn.execute(
-                "SELECT id,url,title,source_type,status,extracted_at FROM pages ORDER BY id"):
-            paras = [r[0] for r in self.conn.execute(
-                "SELECT COALESCE(edited_text,text) FROM paragraphs WHERE page_id=? ORDER BY id",
-                (row[0],))]
-            pages.append(Page(url=row[1], title=row[2], paragraphs=paras,
-                              source_type=row[3], status=row[4], extracted_at=row[5]))
-        return pages
 
     def log_job(self, kind, target, pages, failed):
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")

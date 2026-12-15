@@ -1,7 +1,7 @@
 ; Urdu Unicode Extractor - MEEM ONLINE ACADEMY - Inno Setup 6 script
 [Setup]
 AppName=Urdu Unicode Extractor
-AppVersion=1.0.0
+AppVersion=1.0.4
 AppPublisher=MEEM ONLINE ACADEMY
 DefaultDirName={autopf}\Urdu Unicode Extractor
 DefaultGroupName=MEEM ONLINE ACADEMY

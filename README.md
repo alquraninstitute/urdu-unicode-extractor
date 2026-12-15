@@ -8,16 +8,37 @@ blocks private/internal addresses, and never bypasses logins or paywalls.
 
 ## Features
 - Website Scanner: URL crawl with max pages/depth, same-domain, Urdu-only,
-  start / pause / resume / cancel, live log. Version 1.0.3 sends ordinary
+  start / pause / resume / cancel, live log. Sends ordinary
   browser headers, retries dropped connections, tries the www/non-www
   twin, and falls back to your installed Edge/Chrome for sites that only
-  answer a real browser (403/503/connection reset fixes). Resume: pages already extracted in earlier runs are skipped (their saved links are walked to reach new pages), so a large site can be extracted in batches — run again with a bigger Max pages and only new pages count.
+  answer a real browser (403/503/connection reset fixes).
+- **Resume — jahan chhora wahin se aage (v1.0.4):** the Scanner's Resume
+  checkbox is ON by default. Pages already extracted in earlier runs are
+  skipped (their saved links are walked to reach new pages, without using
+  up the depth limit), and the remaining crawl queue (frontier) is saved
+  when a run ends, hits Max pages, or is cancelled — the next run
+  continues from that queue. URLs are canonicalised (https, no www,
+  no trailing slash, tracking parameters removed), so the same page
+  reached through different-looking links is never extracted twice.
+  The Scanner shows a live status line: known pages, new pages waiting
+  for export, and pages waiting in the resume queue.
+- **Import old export (v1.0.4):** "Purani export file se resume seekhein
+  (Import)" on the Scanner reads a previous JSON export (e.g. an old
+  INFO file, or after changing computers) and seeds those pages as
+  known + already-exported, so they never extract or export again.
+  Do this once after upgrading if old pages still show as "new".
 - Urdu extraction preserving diacritics (zabar, zer, pesh, shadda), NFC,
   headings and paragraphs, duplicates removed, nav/ads stripped.
 - OCR Studio: PDF embedded Urdu text directly; scanned images/PDFs via
   Tesseract OCR with Urdu data (`urd.traineddata`) when installed.
 - Extracted Data: RTL viewer with search.
-- Export Center: TXT, DOCX (RTL), JSON, CSV, HTML, XML.
+- Export Center: TXT, DOCX (RTL), JSON, CSV, HTML, XML. **By default
+  only NEW pages are exported** — pages never exported before — so an
+  export never repeats old data (v1.0.4). Exported pages are marked, and
+  the next export contains only pages extracted after it. Tick
+  "Sab data export karein" only when you deliberately want everything
+  (old + new) in one file. The Export Center always shows how many new
+  pages are waiting.
 - SQLite history, dashboard statistics from the real database.
 
 ## Run from source (Windows)
@@ -28,8 +49,16 @@ pip install -r requirements.txt
 python app.py
 ```
 
+## Version
+1.0.4 — resume/export rework (canonical URLs, frontier queue saved and
+resumed, export-only-new by default, import old JSON export to seed
+resume). See `DEPLOY-BUILD-v1.0.4.md`.
+
 ## Build the Windows EXE
 PyInstaller cannot cross-compile: the `.exe` must be built on Windows.
+GitHub Actions: pushing tag `v1.0.4` runs `build-windows.yml` on a
+Windows runner (tests first, then PyInstaller) and uploads
+`UrduUnicodeExtractor-v1.0.4` artifact containing the EXE.
 On a Windows 10/11 64-bit PC with Python 3.12:
 ```
 build_windows.bat

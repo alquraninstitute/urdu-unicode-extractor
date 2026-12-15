@@ -120,6 +120,31 @@ class Main(QMainWindow):
                      "its Urdu text will be extracted. Only extract content "
                      "you are authorized to reuse.")
         tip.setWordWrap(True); v.addWidget(tip)
+        # Resume (v1.0.4): continue where the last run stopped; pages
+        # already extracted are skipped and never exported again.
+        self.resume = QCheckBox(
+            "Resume — Jahan chhora wahin se aage — purane pages dobara "
+            "nahi aayenge (continue from where you left off; old pages "
+            "will not repeat)")
+        self.resume.setChecked(True)
+        self.resume.setStyleSheet(f"font-weight:bold;color:{NAVY};")
+        v.addWidget(self.resume)
+        self.resume_status = QLabel()
+        self.resume_status.setWordWrap(True)
+        self.resume_status.setStyleSheet(
+            f"background:white;border:1px solid {GOLD};border-radius:8px;"
+            "padding:8px;")
+        v.addWidget(self.resume_status)
+        imp = QPushButton("Purani export file se resume seekhein (Import)")
+        imp.clicked.connect(self._import_export)
+        v.addWidget(imp)
+        imp_tip = QLabel(
+            "Agar computer badla hai ya purani export (INFO) file hai, to "
+            "pehle woh JSON file yahan Import karein — us ke pages 'pehle "
+            "se maujood + export shuda' samjhe jayenge aur dobara nahi "
+            "aayenge. (Import an old JSON export so its pages are known "
+            "and already-exported.)")
+        imp_tip.setWordWrap(True); v.addWidget(imp_tip)
         self.log = QPlainTextEdit(); self.log.setReadOnly(True)
         v.addWidget(self.log, 1)
         return w
@@ -147,7 +172,29 @@ class Main(QMainWindow):
 
     def _export(self):
         w, v = self._page("Export Center")
-        v.addWidget(QLabel("Export all extracted data. Choose a format:"))
+        # Default: ONLY new pages that were never exported, so an
+        # export never repeats the old data. "Sab data" is opt-in.
+        self.export_status = QLabel()
+        self.export_status.setWordWrap(True)
+        self.export_status.setStyleSheet(
+            f"background:white;border:1px solid {GOLD};border-radius:8px;"
+            "padding:10px;font-size:16px;font-weight:bold;"
+            f"color:{NAVY};")
+        v.addWidget(self.export_status)
+        self.export_all = QCheckBox(
+            "Sab data export karein (purane + naye sab) — Export ALL data")
+        self.export_all.setChecked(False)
+        self.export_all.toggled.connect(lambda _checked: self._refresh())
+        v.addWidget(self.export_all)
+        hint = QLabel(
+            "Default mein SIRF naye pages export hote hain jo pehle kabhi "
+            "export nahi hue — purana data dobara nahi aata. Export ke "
+            "baad woh pages 'export shuda' mark ho jate hain. Agar purani "
+            "export (INFO) file ke pages bhi naye ginay ja rahe hon, to "
+            "pehle Website Scanner par 'Purani export file se resume "
+            "seekhein (Import)' se woh file import karein.")
+        hint.setWordWrap(True); v.addWidget(hint)
+        v.addWidget(QLabel("Choose a format:"))
         for fmt in ["TXT", "DOCX", "JSON", "CSV", "HTML", "XML"]:
             b = QPushButton(f"Export {fmt}")
             b.clicked.connect(lambda _=False, f=fmt: self._do_export(f))
@@ -179,7 +226,25 @@ class Main(QMainWindow):
         s = self.store.stats()
         self.stats_label.setText(
             f"Pages scanned: {s['pages']}\nUrdu paragraphs: {s['paragraphs']}\n"
-            f"Urdu words: {s['words']}\nOCR/PDF documents: {s['ocr']}\nJobs: {s['jobs']}")
+            f"Urdu words: {s['words']}\nOCR/PDF documents: {s['ocr']}\nJobs: {s['jobs']}\n"
+            f"Known pages (pehle se maujood): {s['known']}\n"
+            f"Export baqi naye pages: {s['unexported']}\n"
+            f"Frontier baqi (resume queue): {s['frontier']}")
+        if hasattr(self, "resume_status"):
+            self.resume_status.setText(
+                f"Resume status — Known pages (pehle se maujood): {s['known']}  •  "
+                f"Export baqi naye pages: {s['unexported']}  •  "
+                f"Frontier baqi (queue mein waiting): {s['frontier']}")
+        if hasattr(self, "export_status"):
+            if getattr(self, "export_all", None) is not None \
+                    and self.export_all.isChecked():
+                self.export_status.setText(
+                    f"Sab data export hoga: kul {s['pages']} pages "
+                    f"(purane + naye). Naye pages: {s['unexported']}")
+            else:
+                self.export_status.setText(
+                    f"Naye pages (abhi export nahi hue): {s['unexported']}  •  "
+                    f"Kul pages: {s['pages']}")
         self._refresh_data()
         self.history_list.clear()
         for row in self.store.conn.execute(
@@ -202,16 +267,30 @@ class Main(QMainWindow):
         if not url.lower().startswith(("http://", "https://")):
             url = "https://" + url
             self.url.setText(url)
+        resume = self.resume.isChecked()
+        known = self.store.known_pages() if resume else {}
+        frontier = self.store.load_frontier(url) if resume else []
         try:
             self.crawler = core.Crawler(
                 url, max_pages=self.max_pages.value(), max_depth=self.max_depth.value(),
                 same_domain=self.same_domain.isChecked(), urdu_only=self.urdu_only.isChecked(),
-                known=self.store.known_pages(), url_filter=self.url_filter.text(),
+                known=known, url_filter=self.url_filter.text(),
+                initial_queue=frontier,
+                on_checkpoint=lambda entries, u=url:
+                    self.store.save_frontier(entries, u),
                 on_page=lambda p: self.sig.page.emit(p),
                 on_log=lambda m: self.sig.log.emit(m))
         except ValueError as e:
             QMessageBox.warning(self, "Invalid URL", str(e)); return
         self.log.appendPlainText(f"Starting: {url}")
+        if resume:
+            self.log.appendPlainText(
+                f"Resume ON: {len(known)} known pages skip honge, "
+                f"saved queue se {len(frontier)} pages waiting hain — "
+                "jahan chhora wahin se aage.")
+        else:
+            self.log.appendPlainText(
+                "Resume OFF: sab pages dobara check honge.")
         def work():
             pages = self.crawler.run()
             self.store.log_job("website", url, len(pages), self.crawler.failed)
@@ -253,17 +332,68 @@ class Main(QMainWindow):
         self.ocr_out.setPlainText("\n\n".join(page.paragraphs))
         self._refresh()
 
+    def _import_export(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Purani export file chunein (JSON)", "",
+            "JSON export (*.json)")
+        if not path:
+            return
+        try:
+            result = self.store.import_export_json(path)
+        except Exception as e:
+            QMessageBox.warning(
+                self, "Import",
+                f"Yeh file import nahi ho saki:\n{e}\n\n"
+                "Sirf is tool ki purani JSON export file chunein.")
+            return
+        self.pages = self.store.all_pages()
+        self._refresh()
+        msg = (f"Import mukammal: file mein kul {result['total']} pages thay.\n"
+               f"Naye seed hue (known + exported): {result['imported']}\n"
+               f"Pehle se maujood, exported mark hue: "
+               f"{result['marked_exported']}\n"
+               f"Skip hue: {result['skipped']}\n\n"
+               "Ab ye pages dobara extract/export nahi honge — "
+               "jahan chhora wahin se aage.")
+        self.log.appendPlainText(msg.replace("\n", " "))
+        QMessageBox.information(self, "Import — Resume seekh liya", msg)
+
     def _do_export(self, fmt):
-        if not self.pages:
-            QMessageBox.information(self, "Export", "No extracted data yet."); return
+        export_all = self.export_all.isChecked()
+        pages = self.store.all_pages() if export_all \
+            else self.store.unexported_pages()
+        if not pages:
+            if export_all:
+                QMessageBox.information(
+                    self, "Export", "Abhi koi extracted data nahi hai.")
+            else:
+                QMessageBox.information(
+                    self, "Export — koi naya page nahi",
+                    "Koi naya page nahi hai — sab pages pehle hi export "
+                    "ho chuke hain, is liye purana data dobara export "
+                    "nahi kiya gaya.\n\nAgar sab data dobara chahiye to "
+                    "'Sab data export karein' tick karein.")
+            return
+        kind = "sab" if export_all else "naye"
         dest, _ = QFileDialog.getSaveFileName(
-            self, f"Export {fmt}", f"urdu-extract.{fmt.lower()}", f"{fmt} (*.{fmt.lower()})")
+            self, f"Export {fmt} — {len(pages)} {kind} pages",
+            f"urdu-extract-{kind}-{len(pages)}-pages.{fmt.lower()}",
+            f"{fmt} (*.{fmt.lower()})")
         if not dest:
             return
         try:
-            core.export_pages(self.pages, fmt, dest)
+            core.export_pages(pages, fmt, dest)
+            # Only after a successful export: these pages will not
+            # appear in the next 'new pages only' export.
+            self.store.mark_exported([p.url for p in pages])
             self.store.log_export(fmt, dest)
-            QMessageBox.information(self, "Export", f"Saved:\n{dest}")
+            self.pages = self.store.all_pages()
+            self._refresh()
+            QMessageBox.information(
+                self, "Export",
+                f"Saved: {len(pages)} {kind} pages\n{dest}\n\n"
+                "Ye pages ab 'export shuda' mark ho gaye hain — agli "
+                "export mein sirf is ke baad ke naye pages aayenge.")
         except Exception as e:
             QMessageBox.warning(self, "Export failed", str(e))
 
