@@ -98,13 +98,19 @@ def main():
         c._fetch = fetch
         return c
 
-    # Known page with EMPTY links is skipped without fetching.
+    # v1.0.5: known page with EMPTY links = links UNKNOWN (old versions
+    # stored [] for every page). It is fetched once to harvest links,
+    # never counted again; the new page beyond it is extracted. (In
+    # v1.0.4 it was skipped outright: homepage skipped, frontier empty,
+    # run finished with 0 new pages.)
     checkpoints = []
     c3 = fake_crawler("http://www.example.com/", max_pages=5,
+                      html=('<html><body><p>' + URDU + '</p>'
+                            '<a href="/fresh">f</a></body></html>'),
                       known={"https://example.com/": []},
                       on_checkpoint=checkpoints.append)
-    c3._fetch = lambda s, u: (_ for _ in ()).throw(AssertionError("fetched known"))
-    assert c3.run() == [] and c3.skipped == 1
+    assert [g.url for g in c3.run()] == ["https://example.com/fresh"]
+    assert c3.skipped == 1
     assert checkpoints[-1] == []  # nothing left: frontier cleared
 
     # Depth does not grow while walking known pages: a long known chain
@@ -231,8 +237,71 @@ def main():
         assert "exported_at" in cols
         assert [p.url for p in store.unexported_pages()] == [
             "https://example.com/legacy"]
-        assert store.known_pages() == {"https://example.com/legacy": []}
+        # Old '[]' links = unknown, not "no links": harvest on resume.
+        assert store.known_pages() == {"https://example.com/legacy": None}
         assert store.frontier_count() == 0
+    # ---- v1.0.5: Mufti Ji scenario — frontier empty, 2023 known pages
+    # with empty/unknown links, filter "fatwa", Resume ON. The run must
+    # rebuild the road from old pages and extract only NEW pages.
+    site = {
+        "https://example.com/": ["/fatwa/old1", "/fatwa/new1"],
+        "https://example.com/fatwa/old1": ["/fatwa/new2", "/"],
+        "https://example.com/fatwa/old2": ["/fatwa/new3"],
+        "https://example.com/fatwa/new1": [],
+        "https://example.com/fatwa/new2": [],
+        "https://example.com/fatwa/new3": [],
+    }
+    def site_fetch(session, url):
+        r = FakeResp(); r.url = url
+        links = "".join(f'<a href="{h}">x</a>' for h in site.get(url, []))
+        r.text = f"<html><body><p>{URDU}</p>{links}</body></html>"
+        r.content = r.text.encode("utf-8")
+        return r
+    known_old = {"https://example.com/": [],
+                 "https://example.com/fatwa/old1": [],
+                 "https://example.com/fatwa/old2": None}
+    c8 = core.Crawler("https://example.com/", max_pages=10, delay=0,
+                      known=dict(known_old), url_filter="fatwa",
+                      initial_queue=[])  # frontier khali
+    c8._robots_ok = lambda url, session=None: True
+    c8._fetch = site_fetch
+    got8 = [g.url for g in c8.run()]
+    assert sorted(got8) == ["https://example.com/fatwa/new1",
+                            "https://example.com/fatwa/new2",
+                            "https://example.com/fatwa/new3"], got8
+    assert c8.skipped == 3 and c8.failed == 0  # old pages never counted
+
+    # Resume OFF (nayi series): known ignored, old pages extract again.
+    c9 = core.Crawler("https://example.com/", max_pages=10, delay=0,
+                      known={}, url_filter="fatwa", initial_queue=[])
+    c9._robots_ok = lambda url, session=None: True
+    c9._fetch = site_fetch
+    got9 = sorted(g.url for g in c9.run())
+    assert "https://example.com/fatwa/old1" in got9, got9
+
+    # Store round-trip: harvested links are saved, so the next run
+    # walks old pages for free and finds nothing new (no dead end,
+    # no repeats).
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        store = core.Store(Path(td) / "m.db")
+        for u in known_old:
+            store.save_page(core.Page(url=u, title="t", paragraphs=[URDU],
+                                      source_type="website"))
+            store.mark_exported([u])
+        assert store.known_pages()["https://example.com/"] is None
+        c10 = core.Crawler("https://example.com/", max_pages=10, delay=0,
+                           known=store.known_pages(), url_filter="fatwa",
+                           initial_queue=store.load_frontier("https://example.com/"),
+                           on_page=store.save_page,
+                           on_checkpoint=lambda e: store.save_frontier(
+                               e, "https://example.com/"))
+        c10._robots_ok = lambda url, session=None: True
+        c10._fetch = site_fetch
+        assert sorted(g.url for g in c10.run()) == sorted(got8)
+        assert sorted(p.url for p in store.unexported_pages()) == sorted(got8)
+        assert store.known_pages()["https://example.com/"] == [
+            "https://example.com/fatwa/old1",
+            "https://example.com/fatwa/new1"]
     print("ALL TESTS PASS")
 
 if __name__ == "__main__":

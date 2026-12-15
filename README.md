@@ -12,8 +12,10 @@ blocks private/internal addresses, and never bypasses logins or paywalls.
   browser headers, retries dropped connections, tries the www/non-www
   twin, and falls back to your installed Edge/Chrome for sites that only
   answer a real browser (403/503/connection reset fixes).
-- **Resume — jahan chhora wahin se aage (v1.0.4):** the Scanner's Resume
-  checkbox is ON by default. Pages already extracted in earlier runs are
+- **Resume — jahan chhora tha wahin se (v1.0.5):** sirf ek check ka
+  nishan hai, ON by default. Check ON = purane pages skip, sirf naye
+  pages aayenge; check hata dein = nayi series se shuru hoga. Baqi sab
+  pehle jaisa hai. Pages already extracted in earlier runs are
   skipped (their saved links are walked to reach new pages, without using
   up the depth limit), and the remaining crawl queue (frontier) is saved
   when a run ends, hits Max pages, or is cancelled — the next run
@@ -50,15 +52,17 @@ python app.py
 ```
 
 ## Version
-1.0.4 — resume/export rework (canonical URLs, frontier queue saved and
-resumed, export-only-new by default, import old JSON export to seed
-resume). See `DEPLOY-BUILD-v1.0.4.md`.
+1.0.5 — resume dead-end fix: old pages whose links were stored empty
+are fetched once for links only, and when the saved frontier is empty
+the road to new pages is rebuilt from old pages' links (new pages
+first), so a run can no longer finish with 0 new pages while old pages
+remain. See `DEPLOY-BUILD-v1.0.5.md`.
 
 ## Build the Windows EXE
 PyInstaller cannot cross-compile: the `.exe` must be built on Windows.
-GitHub Actions: pushing tag `v1.0.4` runs `build-windows.yml` on a
+GitHub Actions: pushing tag `v1.0.5` runs `build-windows.yml` on a
 Windows runner (tests first, then PyInstaller) and uploads
-`UrduUnicodeExtractor-v1.0.4` artifact containing the EXE.
+`UrduUnicodeExtractor-v1.0.5` artifact containing the EXE.
 On a Windows 10/11 64-bit PC with Python 3.12:
 ```
 build_windows.bat

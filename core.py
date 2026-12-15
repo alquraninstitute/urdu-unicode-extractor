@@ -11,7 +11,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 APP_NAME = "Urdu Unicode Extractor"
 ORG = "MEEM ONLINE ACADEMY"
-VERSION = "1.0.4"
+VERSION = "1.0.5"
 
 # Many Urdu websites sit behind a firewall that rejects unknown/minimal
 # clients with 403 or a dropped connection. Send the same ordinary headers
@@ -198,10 +198,13 @@ class Crawler:
         self.failed = 0
         self.skipped = 0
         # canonical url -> outgoing links, from earlier runs (resume).
-        # A value of [] means "extracted, genuinely no outgoing links":
-        # skip it completely. A value of None means "extracted (e.g.
-        # seeded from an old export file) but links unknown": fetch it
-        # once only to harvest links, never count/export it again.
+        # A non-empty list: walk those links without fetching again.
+        # None OR [] means "extracted but links unknown" (old versions
+        # stored [] for every page, and old INFO exports have no links
+        # at all): fetch it once only to harvest links, never
+        # count/export it again. Treating [] as "no links, skip" was
+        # the v1.0.4 dead end: the homepage skipped, the frontier was
+        # empty, and the run finished with 0 new pages.
         self.known = {}
         for url, links in (known or {}).items():
             key = canonical_url(url)
@@ -363,15 +366,42 @@ class Crawler:
                     "Wait a few minutes and use fewer Max pages.")
         return f"FAILED {url}: {e}"
 
-    def _enqueue(self, links, domain, seen, queue, depth):
-        for nxt in links:
-            nxt = canonical_url(nxt)
-            if nxt in seen or not nxt.startswith("http"):
+    def _enqueue_items(self, items):
+        """Queue (url, depth) items for this run.
+
+        Known pages with saved links are walked for free (no fetch):
+        their links are queued instead, depth unchanged. Known pages
+        whose links are unknown go to the harvest queue (fetched once
+        for links only). Unknown pages go to the new queue, which is
+        always drained first so new pages are reached quickly instead
+        of after harvesting thousands of old pages."""
+        stack = [(canonical_url(u), d) for u, d in reversed(list(items))]
+        while stack:
+            url, depth = stack.pop()
+            if url in self._seen or not url.startswith("http"):
                 continue
-            if self.same_domain and (urlparse(nxt).hostname or "") != domain:
+            if self.same_domain and \
+                    (urlparse(url).hostname or "") != self._domain:
                 continue
-            seen.add(nxt)
-            queue.append((nxt, depth))
+            self._seen.add(url)
+            known_links = self.known.get(url)
+            if url in self.known and known_links:
+                self.skipped += 1
+                if self.skipped % 100 == 0:
+                    self.on_log(f"Skipped {self.skipped} "
+                                "already-extracted pages…")
+                for nxt in reversed(known_links):
+                    stack.append((canonical_url(nxt), depth))
+            elif url in self.known:
+                self._q_harvest.append((url, depth))
+            else:
+                self._q_new.append((url, depth))
+
+    def _enqueue(self, links, depth):
+        self._enqueue_items([(link, depth) for link in links])
+
+    def _remaining_queue(self):
+        return list(self._q_new) + list(self._q_harvest)
 
     @staticmethod
     def _page_links(html_text, url):
@@ -394,18 +424,28 @@ class Crawler:
 
     def run(self):
         import requests
-        domain = urlparse(self.start).hostname or ""
-        # Start page first (discovers newly linked pages), then the saved
-        # frontier queue from where the last run stopped.
-        queue = [(self.start, 0)]
-        seen = {self.start}
-        for q_url, q_depth in self.initial_queue:
-            if q_url in seen:
-                continue
-            if self.same_domain and (urlparse(q_url).hostname or "") != domain:
-                continue
-            seen.add(q_url)
-            queue.append((q_url, q_depth))
+        from collections import deque
+        self._domain = urlparse(self.start).hostname or ""
+        self._seen = set()
+        self._q_new = deque()      # unknown pages: fetched + counted
+        self._q_harvest = deque()  # known pages: fetched for links only
+        # Frontier rebuild seed: every known page on this domain, most
+        # recently extracted first, filter-matching pages first. Used
+        # only when both queues run dry before max_pages, so an empty
+        # saved frontier can never strand the run at 0 new pages:
+        # old pages' links rebuild the road to new pages.
+        known_urls = [u for u in self.known
+                      if (urlparse(u).hostname or "") == self._domain]
+        if self.url_filter:
+            matching = [u for u in known_urls if self.url_filter in u]
+            rest = [u for u in known_urls if self.url_filter not in u]
+            self._seed_known = list(reversed(matching)) + list(reversed(rest))
+        else:
+            self._seed_known = list(reversed(known_urls))
+        self._seed_logged = False
+        # Start page first (discovers newly linked pages), then the
+        # saved frontier queue from where the last run stopped.
+        self._enqueue_items([(self.start, 0)] + list(self.initial_queue))
         session = requests.Session()
         session.headers.update(BROWSER_HEADERS)
         if self.known:
@@ -413,40 +453,45 @@ class Crawler:
                         "will be skipped; only new pages count.")
         if self.initial_queue:
             self.on_log(f"Resume: continuing from saved queue "
-                        f"({len(queue) - 1} pages waiting).")
+                        f"({len(self.initial_queue)} pages waiting).")
         try:
-            self._run_queue(queue, seen, domain, session)
+            self._run_queue(session)
         finally:
             # End / max_pages / cancel / error: save whatever is left so
             # the next run continues exactly from here. Empty = finished.
-            self._checkpoint(queue)
+            self._checkpoint(self._remaining_queue())
         if self.skipped:
             self.on_log(f"Skipped {self.skipped} already-extracted pages in total.")
-        if queue:
-            self.on_log(f"{len(queue)} pages still in queue — saved for "
+        remaining = self._remaining_queue()
+        if remaining:
+            self.on_log(f"{len(remaining)} pages still in queue — saved for "
                         "resume; run again to continue from there.")
         return self.pages
 
-    def _run_queue(self, queue, seen, domain, session):
-        while queue and len(self.pages) < self.max_pages and not self.cancelled:
+    def _run_queue(self, session):
+        while len(self.pages) < self.max_pages and not self.cancelled:
             while self.paused and not self.cancelled:
                 time.sleep(0.2)
             if self.cancelled:
                 break
-            url, depth = queue.pop(0)
-            url = canonical_url(url)
-            known_links = self.known.get(url)
-            if known_links is not None:
-                # Already extracted in an earlier run (an empty link list
-                # counts too): walk its saved links to reach new pages
-                # without fetching it again. Depth does NOT increase
-                # while walking known pages, so a long chain of old
-                # pages cannot exhaust max_depth before new pages.
-                self.skipped += 1
-                if self.skipped % 100 == 0:
-                    self.on_log(f"Skipped {self.skipped} already-extracted pages…")
-                self._enqueue(known_links, domain, seen, queue, depth)
+            if self._q_new:
+                url, depth = self._q_new.popleft()
+            elif self._q_harvest:
+                url, depth = self._q_harvest.popleft()
+            elif self._seed_known:
+                # Both queues dry but max not reached: rebuild the
+                # frontier from old pages (their saved links, or one
+                # links-only fetch each) until new pages appear.
+                if not self._seed_logged:
+                    self._seed_logged = True
+                    self.on_log(
+                        "Frontier khali thi — purane pages ke links se "
+                        "rasta dobara bana raha hai taake naye pages milen…")
+                self._enqueue_items([(self._seed_known.pop(0), 0)])
                 continue
+            else:
+                break
+            url = canonical_url(url)
             if not self._robots_ok(url, session):
                 self.on_log(f"robots.txt blocks: {url}")
                 continue
@@ -478,14 +523,17 @@ class Crawler:
                     html_text = r.text
                 page = extract_from_html(html_text, url, self.urdu_only)
                 page.links = self._page_links(html_text, url)
+                page.links_checked = True
                 # Walking a known page (links were unknown, e.g. seeded
                 # from an old export) does not increase depth.
                 child_depth = depth if url in self.known else depth + 1
                 if self.url_filter and self.url_filter not in url:
                     # Index/list page: follow its links, do not save/count it.
                     if depth < self.max_depth or url in self.known:
-                        self._enqueue(page.links, domain, seen, queue, child_depth)
+                        self._enqueue(page.links, child_depth)
                         if url in self.known:
+                            self.skipped += 1
+                            self.known[url] = page.links
                             self.on_page(page)  # save harvested links
                 elif url in self.known:
                     # Already extracted, links were unknown: keep the
@@ -493,23 +541,26 @@ class Crawler:
                     self.skipped += 1
                     self.known[url] = page.links
                     self.on_page(page)
-                    self._enqueue(page.links, domain, seen, queue, child_depth)
+                    self._enqueue(page.links, child_depth)
                 elif not page.paragraphs:
                     if depth < self.max_depth:
-                        self._enqueue(page.links, domain, seen, queue, child_depth)
+                        self._enqueue(page.links, child_depth)
                 else:
                     self.pages.append(page)
                     self.known[url] = page.links
                     self.on_page(page)
                     self.on_log(f"OK {url} — {len(page.paragraphs)} paragraphs")
                     if depth < self.max_depth:
-                        self._enqueue(page.links, domain, seen, queue, child_depth)
+                        self._enqueue(page.links, child_depth)
                     if len(self.pages) % 50 == 0:
-                        self._checkpoint(queue)
+                        self._checkpoint(self._remaining_queue())
             except Exception as e:
                 if self.cancelled:
                     # Put the interrupted page back so resume retries it.
-                    queue.insert(0, (url, depth))
+                    if url in self.known:
+                        self._q_harvest.appendleft((url, depth))
+                    else:
+                        self._q_new.appendleft((url, depth))
                     break
                 self.failed += 1
                 self.on_log(self.friendly_error(url, e))
@@ -650,6 +701,14 @@ class Store:
         cols = [r[1] for r in self.conn.execute("PRAGMA table_info(pages)")]
         if "links" not in cols:
             self.conn.execute("ALTER TABLE pages ADD COLUMN links TEXT DEFAULT '[]'")
+        if "links_checked" not in cols:
+            # 1 = links column came from a real fetch (an empty list
+            # then truly means "no outgoing links"). Pre-1.0.5 rows
+            # default to 0: their '[]' only means "links unknown", so
+            # resume fetches them once for links instead of skipping
+            # them into a dead end.
+            self.conn.execute(
+                "ALTER TABLE pages ADD COLUMN links_checked INTEGER DEFAULT 0")
         if "exported_at" not in cols:
             # NULL = not exported yet. Export Center exports only these
             # by default, so old pages never repeat in a new export.
@@ -678,37 +737,41 @@ class Store:
     def known_pages(self):
         """canonical url -> outgoing links, for resume.
 
-        []   = extracted, genuinely no outgoing links (skip completely)
-        None = extracted but links unknown, e.g. seeded by importing an
-               old export file (fetch once to harvest links only)."""
+        [links] = walk these without fetching again.
+        []      = fetched before and genuinely has no outgoing links.
+        None    = extracted but links unknown (old '[]' rows, imported
+                  old exports): fetch once to harvest links only."""
         known = {}
-        for url, links in self.conn.execute(
-                "SELECT url, links FROM pages WHERE source_type='website'"):
+        for url, links, checked in self.conn.execute(
+                "SELECT url, links, links_checked FROM pages "
+                "WHERE source_type='website' ORDER BY id"):
             key = canonical_url(url or "")
             if not key.startswith("http"):
-                continue
-            if links is None:
-                known.setdefault(key, None)
                 continue
             try:
                 parsed = _canonical_links(json.loads(links or "[]"))
             except Exception:
                 parsed = []
-            if known.get(key):
-                parsed = _canonical_links(known[key] + parsed)
-            known[key] = parsed
+            if parsed:
+                known[key] = _canonical_links(
+                    list(known.get(key) or []) + parsed)
+            elif checked:
+                known.setdefault(key, [])
+            else:
+                known.setdefault(key, None)
         return known
 
     def save_page(self, page: Page):
         if (page.url or "").startswith("http"):
             page.url = canonical_url(page.url)
         links = _canonical_links(getattr(page, "links", []) or [])
+        links_checked = 1 if (links or getattr(page, "links_checked", False)) else 0
         fp = hashlib.sha256((page.url + "\n".join(page.paragraphs)).encode()).hexdigest()
         cur = self.conn.execute(
-            "INSERT OR IGNORE INTO pages(url,title,source_type,status,extracted_at,fingerprint,links)"
-            " VALUES(?,?,?,?,?,?,?)",
+            "INSERT OR IGNORE INTO pages(url,title,source_type,status,extracted_at,fingerprint,links,links_checked)"
+            " VALUES(?,?,?,?,?,?,?,?)",
             (page.url, page.title, page.source_type, page.status, page.extracted_at, fp,
-             json.dumps(links)))
+             json.dumps(links), links_checked))
         if not cur.rowcount:
             # Duplicate page (same fingerprint, or same canonical URL
             # saved by an older version): refresh its saved links for
@@ -717,9 +780,10 @@ class Store:
             row = self.conn.execute(
                 "SELECT id,links FROM pages WHERE fingerprint=? OR url=? "
                 "ORDER BY id LIMIT 1", (fp, page.url)).fetchone()
-            if row and (links or row[1] is None):
-                self.conn.execute("UPDATE pages SET links=? WHERE id=?",
-                                  (json.dumps(links), row[0]))
+            if row and (links or links_checked):
+                self.conn.execute(
+                    "UPDATE pages SET links=?, links_checked=1 WHERE id=?",
+                    (json.dumps(links), row[0]))
         if cur.lastrowid and cur.rowcount:
             pid = cur.lastrowid
             self.conn.executemany("INSERT INTO paragraphs(page_id,text) VALUES(?,?)",
@@ -888,7 +952,9 @@ class Store:
                     "UPDATE pages SET exported_at=? WHERE id=?", (stamp, pid))
                 if links_json is not None:
                     self.conn.execute(
-                        "UPDATE pages SET links=? WHERE id=? AND links IS NULL",
+                        "UPDATE pages SET links=?, links_checked=1 "
+                        "WHERE id=? AND (links IS NULL OR links='[]' "
+                        "OR COALESCE(links_checked,0)=0)",
                         (links_json, pid))
                 marked += 1
                 continue
@@ -896,10 +962,11 @@ class Store:
                 (url + "\n".join(paragraphs)).encode()).hexdigest()
             cur = self.conn.execute(
                 "INSERT OR IGNORE INTO pages(url,title,source_type,status,"
-                "extracted_at,fingerprint,links,exported_at) "
-                "VALUES(?,?,?,?,?,?,?,?)",
+                "extracted_at,fingerprint,links,exported_at,links_checked) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
                 (url, entry.get("title") or "", "website", "ok",
-                 entry.get("extracted_at") or stamp, fp, links_json, stamp))
+                 entry.get("extracted_at") or stamp, fp, links_json, stamp,
+                 1 if links_json is not None else 0))
             if cur.rowcount and cur.lastrowid:
                 self.conn.executemany(
                     "INSERT INTO paragraphs(page_id,text) VALUES(?,?)",

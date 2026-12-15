@@ -122,10 +122,11 @@ class Main(QMainWindow):
         tip.setWordWrap(True); v.addWidget(tip)
         # Resume (v1.0.4): continue where the last run stopped; pages
         # already extracted are skipped and never exported again.
+        # Sirf ek check ka nishan: ON = jahan chhora tha wahin se
+        # (purane skip, sirf naye pages); OFF = nayi series se shuru.
         self.resume = QCheckBox(
-            "Resume — Jahan chhora wahin se aage — purane pages dobara "
-            "nahi aayenge (continue from where you left off; old pages "
-            "will not repeat)")
+            "Resume — jahan chhora tha wahin se shuru karein "
+            "(check hata dein to nayi series se shuru hoga)")
         self.resume.setChecked(True)
         self.resume.setStyleSheet(f"font-weight:bold;color:{NAVY};")
         v.addWidget(self.resume)
@@ -290,7 +291,7 @@ class Main(QMainWindow):
                 "jahan chhora wahin se aage.")
         else:
             self.log.appendPlainText(
-                "Resume OFF: sab pages dobara check honge.")
+                "Resume OFF: nayi series se shuru hoga, sab pages dobara aayenge.")
         def work():
             pages = self.crawler.run()
             self.store.log_job("website", url, len(pages), self.crawler.failed)
