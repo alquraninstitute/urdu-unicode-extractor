@@ -1,14 +1,15 @@
-# Urdu Unicode Extractor v1.0.4 — MEEM ONLINE ACADEMY
-# Tag v1.0.4 push karne par GitHub Actions Windows EXE banata hai
+# Urdu Unicode Extractor v1.0.6 — MEEM ONLINE ACADEMY
+# Tag v1.0.6 push karne par GitHub Actions Windows installer banata hai
 # (workflow_dispatch se manually bhi chal sakta hai).
+# v1.0.6: --onefile single EXE ki jagah --onedir + Inno Setup installer
+# (install hota hai, Desktop/Start Menu shortcut, tez khulta hai).
 name: Build Windows EXE
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag to attach EXE to'
+        description: 'Release tag to attach installer to (e.g. v1.0.6)'
         required: false
-        default: ''
   push:
     tags: ['v*']
 permissions:
@@ -23,14 +24,21 @@ jobs:
           python-version: '3.12'
       - run: pip install -r requirements.txt
       - run: python test_core.py
-      - run: pyinstaller --noconfirm --windowed --onefile --name UrduUnicodeExtractor --icon icon.ico --version-file version_info.txt app.py
+      - run: pyinstaller --noconfirm --windowed --onedir --name UrduUnicodeExtractor --icon icon.ico --version-file version_info.txt app.py
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+      - name: Build installer
+        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss'
       - uses: actions/upload-artifact@v4
         with:
-          name: UrduUnicodeExtractor-v1.0.4
-          path: dist/UrduUnicodeExtractor.exe
-      - name: Attach EXE to release
+          name: UrduUnicodeExtractor-Setup-v1.0.6
+          path: dist-installer/UrduUnicodeExtractor-Setup-v1.0.6.exe
+      - name: Attach installer to release
         if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
-        run: gh release upload $env:RELEASE_TAG dist/UrduUnicodeExtractor.exe --clobber
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.release_tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          gh release upload $tag dist-installer/UrduUnicodeExtractor-Setup-v1.0.6.exe --clobber
