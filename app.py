@@ -25,12 +25,20 @@ class Signals(QObject):
     log = Signal(str)
     page = Signal(object)
     done = Signal(str)
+    checkpoint = Signal(object, str)
 
 class Main(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Urdu Unicode Extractor — MEEM ONLINE ACADEMY")
-        self.resize(1180, 760)
+        self.setMinimumSize(900, 560)
+        screen = QApplication.primaryScreen()
+        if screen:
+            avail = screen.availableGeometry()
+            self.resize(min(1180, avail.width()-40), min(760, avail.height()-40))
+            self.move(avail.center().x()-self.width()//2, avail.center().y()-self.height()//2)
+        else:
+            self.resize(1100, 700)
         self.setStyleSheet(STYLE)
         data_dir = Path(os.environ.get("APPDATA", Path.home())) / "UrduUnicodeExtractor"
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -41,6 +49,10 @@ class Main(QMainWindow):
         self.sig.log.connect(lambda m: self.log.appendPlainText(m))
         self.sig.page.connect(self._on_page)
         self.sig.done.connect(self._on_done)
+        self.sig.checkpoint.connect(lambda e,u: self.store.save_frontier(e,u))
+        self._refresh_timer = QTimer(self); self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.timeout.connect(self._refresh)
+        self._running = False
 
         root = QWidget(); layout = QHBoxLayout(root); layout.setContentsMargins(0, 0, 0, 0)
         side = QWidget(); side.setFixedWidth(230)
@@ -108,6 +120,7 @@ class Main(QMainWindow):
         for label, fn, gold in [("Start", self._start, True), ("Pause", self._pause, False),
                                 ("Resume", self._resume, False), ("Cancel", self._cancel, False)]:
             b = QPushButton(label)
+            if label == "Start": self.start_btn = b
             if gold: b.setObjectName("gold")
             b.clicked.connect(fn); btns.addWidget(b)
         btns.addStretch(1); v.addLayout(btns)
@@ -146,7 +159,7 @@ class Main(QMainWindow):
             "aayenge. (Import an old JSON export so its pages are known "
             "and already-exported.)")
         imp_tip.setWordWrap(True); v.addWidget(imp_tip)
-        self.log = QPlainTextEdit(); self.log.setReadOnly(True)
+        self.log = QPlainTextEdit(); self.log.setReadOnly(True); self.log.setMaximumBlockCount(2000)
         v.addWidget(self.log, 1)
         return w
 
@@ -253,15 +266,34 @@ class Main(QMainWindow):
             self.history_list.addItem(f"{row[4]}  {row[0]}  {row[1]}  pages={row[2]} failed={row[3]}")
 
     def _refresh_data(self):
+        if not hasattr(self, "data_list"):
+            return
+        # Rebuilding a list of tens of thousands of paragraphs on
+        # every extracted page froze the window (v1.0.5 bug). Only
+        # fill it when its page is visible, and cap the rows.
+        if hasattr(self, "stack") and self.stack.currentIndex() != 3:
+            return
         q = self.search.text().strip() if hasattr(self, "search") else ""
+        self.data_list.setUpdatesEnabled(False)
         self.data_list.clear()
+        shown = 0
         for p in self.pages:
             for para in p.paragraphs:
                 if q and q not in para and q not in p.url:
                     continue
-                self.data_list.addItem(para)
+                self.data_list.addItem(para); shown += 1
+                if shown >= 1000:
+                    break
+            if shown >= 1000:
+                break
+        if shown >= 1000:
+            self.data_list.addItem("… (pehle 1000 paragraphs dikhaye gaye hain; Search se talaash karein)")
+        self.data_list.setUpdatesEnabled(True)
 
     def _start(self):
+        if self._running:
+            self.log.appendPlainText("Pehle wala kaam abhi chal raha hai — Pause/Cancel karein ya khatam hone dein.")
+            return
         url = self.url.text().strip()
         if not url:
             QMessageBox.warning(self, "URL", "Enter a website URL first."); return
@@ -278,7 +310,7 @@ class Main(QMainWindow):
                 known=known, url_filter=self.url_filter.text(),
                 initial_queue=frontier,
                 on_checkpoint=lambda entries, u=url:
-                    self.store.save_frontier(entries, u),
+                    self.sig.checkpoint.emit(entries, u),
                 on_page=lambda p: self.sig.page.emit(p),
                 on_log=lambda m: self.sig.log.emit(m))
         except ValueError as e:
@@ -292,12 +324,20 @@ class Main(QMainWindow):
         else:
             self.log.appendPlainText(
                 "Resume OFF: nayi series se shuru hoga, sab pages dobara aayenge.")
+        self._running = True
+        self.start_btn.setEnabled(False); self.start_btn.setText("Chal raha hai…")
         def work():
-            pages = self.crawler.run()
-            self.store.log_job("website", url, len(pages), self.crawler.failed)
-            self.sig.done.emit(f"Finished: {len(pages)} new pages, "
-                               f"{self.crawler.skipped} already done (skipped), "
-                               f"{self.crawler.failed} failed.")
+            try:
+                pages = self.crawler.run()
+                # DB sirf main thread se chhooein (worker se sqlite
+                # istemal window hang/corrupt kar sakta tha).
+                self._pending_job = (url, len(pages), self.crawler.failed)
+                msg = (f"Finished: {len(pages)} new pages, "
+                       f"{self.crawler.skipped} already done (skipped), "
+                       f"{self.crawler.failed} failed.")
+            except Exception as e:
+                msg = f"Error: kaam ruk gaya — {e}"
+            self.sig.done.emit(msg)
         threading.Thread(target=work, daemon=True).start()
 
     def _pause(self):
@@ -313,9 +353,15 @@ class Main(QMainWindow):
         if page.url not in {p.url for p in self.pages}:
             self.pages.append(page)
         self.store.save_page(page)
-        self._refresh()
+        if not self._refresh_timer.isActive():
+            self._refresh_timer.start(1500)
 
     def _on_done(self, msg):
+        self._running = False
+        job = getattr(self, "_pending_job", None); self._pending_job = None
+        if job:
+            self.store.log_job("website", job[0], job[1], job[2])
+        self.start_btn.setEnabled(True); self.start_btn.setText("Start")
         self.log.appendPlainText(msg)
         self._refresh()
 
@@ -397,6 +443,12 @@ class Main(QMainWindow):
                 "export mein sirf is ke baad ke naye pages aayenge.")
         except Exception as e:
             QMessageBox.warning(self, "Export failed", str(e))
+
+    def closeEvent(self, event):
+        if self.crawler:
+            self.crawler.cancelled = True
+            self.crawler.paused = False
+        event.accept()
 
 def main():
     app = QApplication(sys.argv)

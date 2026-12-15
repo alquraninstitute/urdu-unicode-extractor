@@ -1,6 +1,6 @@
 """Urdu Unicode Extractor - core engine (MEEM ONLINE ACADEMY).
 Extract. Preserve. Export. Only process content you are authorized to reuse."""
-import csv, hashlib, html, io, ipaddress, json, re, socket, sqlite3, time
+import csv, hashlib, threading, html, io, ipaddress, json, re, socket, sqlite3, time
 import unicodedata, urllib.robotparser
 from dataclasses import dataclass, field, replace as dc_replace
 from datetime import datetime, timezone
@@ -11,7 +11,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 APP_NAME = "Urdu Unicode Extractor"
 ORG = "MEEM ONLINE ACADEMY"
-VERSION = "1.0.5"
+VERSION = "1.0.6"
 
 # Many Urdu websites sit behind a firewall that rejects unknown/minimal
 # clients with 403 or a dropped connection. Send the same ordinary headers
@@ -683,7 +683,10 @@ def export_pages(pages, fmt: str, dest: str) -> str:
 # ---------- Database ----------
 class Store:
     def __init__(self, db_path):
-        self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=30)
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA busy_timeout=30000")
         self.conn.executescript("""
         CREATE TABLE IF NOT EXISTS pages(
           id INTEGER PRIMARY KEY, url TEXT, title TEXT, source_type TEXT,

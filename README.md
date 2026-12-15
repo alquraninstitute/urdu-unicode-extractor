@@ -52,6 +52,14 @@ python app.py
 ```
 
 ## Version
+1.0.6 — proper Windows installer (Inno Setup, per-user, Desktop +
+Start Menu shortcut, uninstaller) instead of the single --onefile EXE
+that opened slowly / sometimes did not open; window now fits the
+screen; extracted-data list no longer freezes the window on large
+data; Start cannot be pressed twice; worker errors are shown instead
+of leaving the app stuck; database is only touched from the main
+thread. See `DEPLOY-BUILD-v1.0.6.md`.
+
 1.0.5 — resume dead-end fix: old pages whose links were stored empty
 are fetched once for links only, and when the saved frontier is empty
 the road to new pages is rebuilt from old pages' links (new pages
@@ -60,9 +68,9 @@ remain. See `DEPLOY-BUILD-v1.0.5.md`.
 
 ## Build the Windows EXE
 PyInstaller cannot cross-compile: the `.exe` must be built on Windows.
-GitHub Actions: pushing tag `v1.0.5` runs `build-windows.yml` on a
+GitHub Actions: pushing tag `v1.0.6` runs `build-windows.yml` on a
 Windows runner (tests first, then PyInstaller) and uploads
-`UrduUnicodeExtractor-v1.0.5` artifact containing the EXE.
+`UrduUnicodeExtractor-Setup-v1.0.6` artifact containing the installer EXE, and attaches it to the release.
 On a Windows 10/11 64-bit PC with Python 3.12:
 ```
 build_windows.bat

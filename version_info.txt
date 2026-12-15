@@ -1,9 +1,9 @@
 VSVersionInfo(
-  ffi=FixedFileInfo(filevers=(1,0,5,0), prodvers=(1,0,5,0)),
+  ffi=FixedFileInfo(filevers=(1,0,6,0), prodvers=(1,0,6,0)),
   kids=[StringFileInfo([StringTable('040904B0', [
     StringStruct('CompanyName', 'MEEM ONLINE ACADEMY'),
     StringStruct('FileDescription', 'Urdu Unicode Extractor - Extract. Preserve. Export.'),
-    StringStruct('FileVersion', '1.0.5'),
+    StringStruct('FileVersion', '1.0.6'),
     StringStruct('ProductName', 'Urdu Unicode Extractor'),
-    StringStruct('ProductVersion', '1.0.5')])]),
+    StringStruct('ProductVersion', '1.0.6')])]),
     VarFileInfo([VarStruct('Translation', [1033, 1200])])])
