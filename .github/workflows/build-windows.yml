@@ -1,5 +1,11 @@
+# Urdu Unicode Extractor v1.0.4 — MEEM ONLINE ACADEMY
+# Tag v1.0.4 push karne par GitHub Actions Windows EXE banata hai
+# (workflow_dispatch se manually bhi chal sakta hai).
 name: Build Windows EXE
-on: [workflow_dispatch, push]
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
 jobs:
   build:
     runs-on: windows-latest
@@ -13,5 +19,5 @@ jobs:
       - run: pyinstaller --noconfirm --windowed --onefile --name UrduUnicodeExtractor --icon icon.ico --version-file version_info.txt app.py
       - uses: actions/upload-artifact@v4
         with:
-          name: UrduUnicodeExtractor
+          name: UrduUnicodeExtractor-v1.0.4
           path: dist/UrduUnicodeExtractor.exe
